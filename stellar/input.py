@@ -86,8 +86,8 @@ class Pad:
 
     @staticmethod
     def centred(value):
-        """Triggers rest at a rail; anything near ±32767 is not stick input."""
-        return 0 if abs(value) > 31000 else value
+        """Zero only values parked on the rail; full stick throw is 32760."""
+        return 0 if abs(value) >= 32767 else value
 
     def navigation(self, now=None):
         """Up/Down/Left/Right with auto-repeat from the D-pad, then the left stick."""

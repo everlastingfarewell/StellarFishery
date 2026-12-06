@@ -72,7 +72,8 @@ class App:
         self.app_dir = Path(app_dir) if app_dir else APP_DIR
         self.ocean = Ocean.for_display(width, height)
         self.ocean.camera.height = initial_height
-        self.scene = Scene().default_scene()
+        # Start empty: the six sample primitives are one menu action away.
+        self.scene = Scene()
         self.ocean.scene = self.scene
         self.recorder = Recorder()
         self.keyboard = Keyboard()

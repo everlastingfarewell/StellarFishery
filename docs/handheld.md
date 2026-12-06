@@ -40,7 +40,7 @@ the app picks the pair that is actually moving.
 
 | Page | Items | Requirement |
 | --- | --- | --- |
-| 1 建模 | 立方体 / 球体 / 圆柱 / 圆锥 / 棱柱 / 棱台 | six primitives, added in front of the camera |
+| 1 建模 | 立方体 / 球体 / 圆柱 / 圆锥 / 棱柱 / 棱台 | six primitives added 3.5 m ahead of the camera; the scene starts empty, 恢复示例 adds the sample set |
 | 2 存储 | 浏览导入 OBJ / 选择目录 / 导出 OBJ / 清空 / 恢复示例 | OBJ + MTL round trip, folder picker |
 | 3 编辑 | 材质颜色（选择列表）/ 金属度 / 粗糙度 / 纹理样式 | material editing; numbers accept digits and one dot only |
 | 4 变换 | 移动 X/Y/Z / 旋转 Y / 缩放 / 重置 | translate, rotate, scale |
