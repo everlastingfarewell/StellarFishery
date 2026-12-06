@@ -539,8 +539,10 @@ class Ocean:
                 perpendicular = (tx-player.x-along*dx)**2 + (tz-player.z-along*dz)**2
                 if along > 0 and perpendicular < .845**2:
                     reach = min(reach, max(0, along-math.sqrt(.845**2-perpendicular)/3))
+            # Sit the camera above the shoulders so the body and the sand at
+            # its feet stay in view instead of hiding the ground.
             eye = Camera(player.x+reach*dx, player.z+reach*dz, player.yaw,
-                         player.pitch, player.height)
+                         max(-1.2, player.pitch - 0.10), player.height + 1.35)
             eye.constrain()
             self.camera = eye
             try:
@@ -647,13 +649,22 @@ def run(frames, initial_height=0.8):
                         if name == "f2":
                             app.pending_shot.append(True)
                             continue
-                        if name == "y" and not overlay_open:
+                        if name == "y":
                             app.ocean.third_person = not app.ocean.third_person
+                            continue
+                        if app.placing is not None:
+                            if name == "a":
+                                app.placement_confirm()
+                            elif name in ("x", "b"):
+                                app.placement_cancel()
                             continue
                         app.handle_action(name, now)
                         overlay_open = (app.menu.open or app.keyboard.active
                                         or app.browser.active)
-                    if overlay_open:
+                    if app.placing is not None:
+                        app.placement_step(pad.camera_axes(), now - previous)
+                        previous = now
+                    elif overlay_open:
                         direction = pad.navigation(now)
                         if direction:
                             app.handle_action(direction, now)

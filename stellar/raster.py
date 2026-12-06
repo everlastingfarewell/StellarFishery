@@ -72,6 +72,23 @@ def render(scene, camera, pitch, width, height, water_t, rgb, mask):
     return rgb, mask
 
 
+def _shadows(scene, camera, pitch, painter, width, height):
+    """Soft ellipse on the water under each object, so its height reads."""
+    for obj in scene.objects:
+        positions, _ = obj.world_positions()
+        base = positions.mean(axis=0)
+        radius = float(np.max(positions[:, 0] - positions[:, 0].min())) or 0.5
+        e_r, e_y, e_f = view_offsets(np.array([base], np.float32), camera, camera.yaw)
+        if e_f[0] <= NEAR:
+            continue
+        x, y, t = project(e_r, e_y, e_f, camera.yaw, pitch, width, height)
+        if not (0 <= x[0] <= width and 0 <= y[0] <= height):
+            continue
+        size = max(2.0, radius * width / (0.82 * t[0]))
+        painter.ellipse((x[0] - size, y[0] - size * 0.34,
+                         x[0] + size, y[0] + size * 0.34), fill=(26, 58, 63))
+
+
 def _paint(scene, camera, pitch, width, height):
     colour = Image.new("RGB", (width, height))
     alpha = Image.new("L", (width, height), 0)

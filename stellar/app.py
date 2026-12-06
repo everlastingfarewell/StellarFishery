@@ -85,6 +85,7 @@ class App:
         self.fps = 0.0
         self.shot_index = 0
         self.obj_index = 0
+        self.placing = None
         self.last_message = ""
 
     # -- helpers used by the menu pages ----------------------------------
@@ -130,8 +131,44 @@ class App:
         camera = self.ocean.camera
         forward = np.array([math.sin(camera.yaw), 0, math.cos(camera.yaw)], np.float32)
         spot = np.array([camera.x, 0, camera.z], np.float32) + forward * 3.5
-        self.scene.add(name, (float(spot[0]), 0.6, float(spot[2])), 1.0)
-        self.menu.note(f"添加 {name}", 0)
+        obj = self.scene.add(name, (float(spot[0]), 0.45, float(spot[2])), 1.0)
+        self.placing = obj
+        # Place in first person: in third person the avatar hides the object.
+        self._placing_third = self.ocean.third_person
+        self.ocean.third_person = False
+        self.menu.open = False
+        self.menu.note("左摇杆：左右/上下   右摇杆：旋转/前后   A 确认   X 取消", 0)
+
+    def placement_step(self, axes, seconds):
+        """Move and turn the object being placed; sticks drive it directly."""
+        obj = self.placing
+        if obj is None:
+            return
+        seconds = min(max(seconds, 0.0), 0.1)
+        values = np.clip(np.asarray(axes, dtype=float) / 32767.0, -1, 1)
+        values = np.sign(values) * np.maximum(np.abs(values) - 0.12, 0) / 0.88
+        left_x, left_y, right_x, right_y = values
+        x, y, z = obj.transform.position
+        obj.transform.position = (float(np.clip(x + left_x * 4.0 * seconds, -60, 60)),
+                                  float(np.clip(y - left_y * 3.0 * seconds, 0.0, 8.0)),
+                                  float(np.clip(z + right_y * 4.0 * seconds, -60, 60)))
+        rotation = list(obj.transform.rotation)
+        rotation[1] = (rotation[1] + right_x * 90.0 * seconds) % 360
+        obj.transform.rotation = tuple(rotation)
+
+    def placement_confirm(self):
+        if self.placing is not None:
+            self.menu.note(f"放置 {self.placing.name}", 0)
+        self.ocean.third_person = getattr(self, "_placing_third", False)
+        self.placing = None
+
+    def placement_cancel(self):
+        if self.placing is not None:
+            self.scene.objects.remove(self.placing)
+            self.scene.selected = max(0, len(self.scene.objects) - 1)
+            self.menu.note("取消放置", 0)
+        self.ocean.third_person = getattr(self, "_placing_third", False)
+        self.placing = None
 
     def move_selected(self, axis, delta):
         obj = self.selected()
