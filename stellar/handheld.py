@@ -330,6 +330,7 @@ class Ocean:
         self.caustics = None
         self.palm_sprites = tuple(np.asarray(palm_sprite(i)) for i in range(16))
         self.trail = WaterTrail()
+        self.scene = None
         self.third_person = False
         self.walking = False
         self.walkers = [beach_walker(step) for step in (0, 2, -2)]
@@ -593,12 +594,24 @@ class Ocean:
         self.trail.light_surface(water, self.water_coords, seconds)
         color = self.background.copy()
         color[self.water_pixels] = np.clip(water*self.water_haze + self.water_sky, 0, 255).astype(np.uint8)
+        if self.scene is not None:
+            from .raster import render
+            base = color.astype(np.float32) / 255.0
+            depth = np.full(color.shape[:2], np.inf, np.float32)
+            mask = np.zeros(color.shape[:2], bool)
+            render(self.scene, self.camera, self.camera.pitch, color.shape[1],
+                   color.shape[0], depth, base, mask)
+            color = np.clip(base * 255, 0, 255).astype(np.uint8)
         return Image.fromarray(color)
 
 
 def run(frames, initial_height=0.8):
+    """Interactive handheld session: water, scene, menu, keyboard and browser."""
     import fcntl
     import mmap
+
+    from .app import App
+    from .input import BUTTONS, Pad
 
     with open("/dev/fb0", "r+b", buffering=0) as fb:
         def geometry():
@@ -608,45 +621,47 @@ def run(frames, initial_height=0.8):
             raise RuntimeError("Expected the TG4040 32-bit framebuffer")
         with open("/sys/class/graphics/fb0/stride") as source:
             stride = int(source.read())
-        ocean = Ocean.for_display(width, height)
-        ocean.camera.height = initial_height
-        # Camera movement invalidates the projection for every pixel. Use a
-        # smaller grid while moving so the new view and waves arrive together.
-        moving_ocean = Ocean(128, round(128 * height / width))
-        moving_ocean.camera = ocean.camera
-        moving_ocean.trail = ocean.trail
+        app = App(width, height, initial_height)
+        pad = Pad()
+        render_total = 0.0
+        write_total = 0.0
         with mmap.mmap(fb.fileno(), stride * geometry()[3], access=mmap.ACCESS_WRITE) as display:
-            stick = os.open("/dev/input/js0", os.O_RDONLY | os.O_NONBLOCK)
             start = time.monotonic()
             count = 0
+            previous = start
             try:
-                axis_count = fcntl.ioctl(stick, 0x80016a11, bytes(1))[0]
-                axis_map = fcntl.ioctl(stick, 0x80406a32, bytes(64))[:axis_count]
-                button_count = fcntl.ioctl(stick, 0x80016a12, bytes(1))[0]
-                button_map = struct.unpack("=512H", fcntl.ioctl(stick, 0x84006a34, bytes(1024)))[:button_count]
-                controls = Stick(axis_map, button_map)
-                print(f"Stick axes LX/LY/RX/RY: {controls.indices}", flush=True)
-                print(f"Height buttons L1/R1: {controls.shoulders}", flush=True)
-                previous = start
-                last_pose = None
+                print(f"sticks {pad.axis_map} buttons {[BUTTONS.get(c, c) for c in pad.button_map]}",
+                      flush=True)
                 while frames == 0 or count < frames:
-                    while select.select([stick], [], [], 0)[0]:
-                        if controls.event(os.read(stick, 8)):
-                            return
                     now = time.monotonic()
-                    ocean.camera.move(controls.values, now - previous, controls.vertical, controls.third_person)
-                    previous = now
-                    camera = ocean.camera
-                    pose = (camera.x, camera.z, camera.yaw, camera.pitch, camera.height, camera.look_offset)
-                    if last_pose is not None:
-                        ocean.trail.advance(now-start, last_pose, pose, bottom_height)
-                    renderer = moving_ocean if pose != last_pose else ocean
-                    renderer.third_person = controls.third_person
-                    renderer.walking = last_pose is not None and pose[:2] != last_pose[:2]
-                    last_pose = pose
-                    if not renderer.third_person:
-                        renderer.update_view()
-                    raw = renderer.framebuffer_bytes(time.monotonic()-start, (width, height))
+                    overlay_open = (app.menu.open or app.keyboard.active
+                                    or app.browser.active)
+                    for kind, name, _ in pad.events():
+                        if kind != "press":
+                            continue
+                        if name in ("select", "mode"):
+                            return
+                        if name == "y" and not overlay_open:
+                            app.ocean.third_person = not app.ocean.third_person
+                            continue
+                        app.handle_action(name, now)
+                        overlay_open = (app.menu.open or app.keyboard.active
+                                        or app.browser.active)
+                    if overlay_open:
+                        direction = pad.navigation(now)
+                        if direction:
+                            app.handle_action(direction, now)
+                    else:
+                        app.ocean.camera.move(pad.camera_axes(), now - previous,
+                                              pad.height(), app.ocean.third_person)
+                        previous = now
+                    image = app.frame(now - start)
+                    if app.pending_shot:
+                        app.pending_shot.clear()
+                        app.screenshot(image)
+                    render_total += time.monotonic() - now
+                    raw = image.convert("RGBA").tobytes("raw", "BGRA")
+                    started = time.monotonic()
                     x, y = geometry()[4:6]
                     offset = y * stride + x * 4
                     if stride == width * 4:
@@ -655,10 +670,16 @@ def run(frames, initial_height=0.8):
                         for row in range(height):
                             pos = offset + row * stride
                             display[pos:pos+width*4] = raw[row*width*4:(row+1)*width*4]
+                    write_total += time.monotonic() - started
                     count += 1
+                    if count % 15 == 0:
+                        app.fps = count / max(1e-6, time.monotonic() - start)
             finally:
-                os.close(stick)
-            print(f"{count} frames in {time.monotonic()-start:.2f}s", flush=True)
+                pad.close()
+            elapsed = time.monotonic() - start
+            print(f"{count} frames in {elapsed:.2f}s ({count/elapsed:.1f} fps, "
+                  f"render {render_total/max(count,1)*1000:.1f} ms, "
+                  f"upload {write_total/max(count,1)*1000:.1f} ms)", flush=True)
 
 
 def window(height=0.8):
