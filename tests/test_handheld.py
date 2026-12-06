@@ -5,28 +5,112 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+from PIL import Image
 
+from stellar.coast import WaterTrail, beach_sites, draw_sea_life, fish_positions, project
 from stellar.handheld import Camera, Ocean, Stick, bottom_height, terrain_hit, shore_segment, caustic_strength
 
 
 class HandheldTests(unittest.TestCase):
+    def test_pitched_palm_matches_world_height_and_width(self):
+        ocean = Ocean(192, 144)
+        sprite = np.zeros((160, 128, 4), dtype=np.uint8)
+        sprite[..., 3] = 255
+        sprite[:80, :, 1] = 255  # green crown above a red trunk
+        sprite[80:, :, 0] = 255
+        ocean.palm_sprites = [sprite]
+        clear = np.full((144, 192), np.inf, dtype=np.float32)
+        for pitch, distance, level in ((0, 8, 1.1), (-.2, 8, .5),
+                                       (.8, 8, 7.8), (1.2, 2, 6.2)):
+            camera = Camera(x=-60, z=0, height=5.6, pitch=pitch)
+            ocean.background.fill(0)
+            ocean.water_pixels.fill(False)
+            with patch("stellar.handheld.palms", return_value=[(-60, distance, 10)]):
+                ocean.draw_palms(camera, clear, clear)
+            # At a known height on the plane, a 10 m palm spans 5.2 m.
+            point = project(camera, (192, 144))
+            left, row, *_ = point(-62.6, 4+level, distance)
+            right = point(-57.4, 4+level, distance)[0]
+            line = ocean.background[round(row)]
+            cols = np.flatnonzero(line.any(axis=1))
+            self.assertAlmostEqual(cols[0], left, delta=2)
+            self.assertAlmostEqual(cols[-1], right, delta=2)
+            self.assertEqual(line[96, int(level > 5)], 255)
+
+    def test_shore_scatters_only_on_slope(self):
+        sites = {site for z in range(-200, 201, 8) for site in beach_sites(z, shore_segment)}
+        self.assertEqual({seed & 1 for _, _, seed in sites}, {0, 1})
+        for x, z, _ in sites:
+            for dx, dz in ((.3, 0), (-.3, 0), (0, .3), (0, -.3)):
+                self.assertTrue(0 < bottom_height(x+dx, z+dz) < 4)
+
+    def test_school_moves_and_is_occluded(self):
+        camera = Camera(x=20, height=-2)
+        fish = list(fish_positions(camera, 0, bottom_height))
+        self.assertTrue(fish)
+        for x, y, z, *_ in fish:
+            self.assertTrue(bottom_height(x, z) < y < 0)
+        x, y, z = fish[0][:3]
+        camera = Camera(x=x, height=y, z=z-3)
+        frames = []
+        for seconds, distance in ((0, 32), (1, 32), (0, 0)):
+            pixels = np.zeros((96, 128, 3), dtype=np.uint8)
+            draw_sea_life(pixels, camera, seconds, bottom_height, np.full((96,128), distance), [])
+            frames.append(pixels)
+        self.assertTrue(frames[0].any())
+        self.assertFalse(np.array_equal(*frames[:2]))
+        self.assertFalse(frames[2].any())
+
+    def test_water_trail_entry_motion_and_expiry(self):
+        trail = WaterTrail()
+        def pose(x, height):
+            return (x, -12, 0, 0, height, 0)
+        dry, sea, dive = pose(-40, 5.6), pose(12, .8), pose(12, -.3)
+        trail.advance(0, sea, dry, bottom_height)
+        trail.advance(.1, sea, sea, bottom_height)
+        self.assertFalse(trail.events)
+        trail.advance(1, dry, sea, bottom_height)
+        water = np.zeros((2,3), dtype=np.float32)
+        trail.light_surface(water, (np.array([12.23, 40]), np.array([-12, -12])), 1)
+        self.assertTrue(water[0].all())
+        self.assertFalse(water[1].any())
+        trail.advance(1.1, sea, dive, bottom_height)
+        self.assertLess(trail.events[-1][2], 0)
+        trail.advance(3, dive, dive, bottom_height)
+        self.assertFalse(trail.events)
+
+    def test_third_person_right_stick_projects_avatar(self):
+        ocean = Ocean(128, 96)
+        ocean.third_person = True
+        for x, height in ((-80, 5.6), (20, 0.8), (20, -2)):
+            ocean.camera = Camera(x=x, height=height)
+            with patch.object(ocean, "scene_frame", side_effect=lambda _: Image.new("RGB", (128, 96))):
+                neutral = ocean.frame(0).getbbox()
+                ocean.camera.move([0, 0, 32767, 0], .1, third_person=True)
+                turned = ocean.frame(0).getbbox()
+                self.assertLess(turned[0], neutral[0])
+                ocean.camera.move([0, 0, 0, -32767], .1, third_person=True)
+                self.assertGreater(ocean.frame(0).getbbox()[1], turned[1])
+                ocean.camera.move([0, 0, -32767, 32767], .1, third_person=True)
+                self.assertEqual(ocean.frame(0).getbbox(), neutral)
+
     def test_camera_movement_and_dead_zone(self):
         camera = Camera()
         camera.move([2000, -2000, 2000, -2000], 0.1)
         self.assertEqual(camera, Camera())
         camera.move([0, -32768, 0, 0], 0.1)
-        self.assertAlmostEqual(camera.z, -11.1)
+        self.assertAlmostEqual(camera.z, -12 + .9/1.32)
         camera.move([32767, 0, 0, 0], 0.1)
-        self.assertAlmostEqual(camera.x, 0.9)
+        self.assertAlmostEqual(camera.x, .9/1.32)
         camera = Camera(yaw=math.pi / 2)
         camera.move([0, -32768, 0, 0], 0.1)
-        self.assertAlmostEqual(camera.x, 0.9)
+        self.assertAlmostEqual(camera.x, .9/1.32)
         self.assertAlmostEqual(camera.z, -12)
 
     def test_diagonal_speed_and_time_steps(self):
         camera = Camera()
         camera.move([32767, -32768, 0, 0], 0.1)
-        self.assertAlmostEqual(math.hypot(camera.x, camera.z + 12), 0.9)
+        self.assertAlmostEqual(math.hypot(camera.x, camera.z + 12), .9/1.32)
         fine, coarse = Camera(), Camera()
         for _ in range(20):
             fine.move([0, -32768, 0, 0], 0.05)
@@ -82,7 +166,7 @@ class HandheldTests(unittest.TestCase):
             r1, l1 = mapping.index(311), mapping.index(310)
             stick.event(struct.pack("=IhBB", 0, 1, 0x81, r1))
             camera.move([0] * 4, 0.1, stick.vertical)
-            self.assertAlmostEqual(camera.height, -0.05)
+            self.assertAlmostEqual(camera.height, -.5 + .45/1.32)
             stick.event(struct.pack("=IhBB", 0, 1, 1, l1))
             self.assertEqual(stick.vertical, 0)
             stick.event(struct.pack("=IhBB", 0, 0, 1, r1))
@@ -194,12 +278,12 @@ class HandheldTests(unittest.TestCase):
         start_x = camera.x
         for _ in range(30):
             camera.move([-32768, 0, 0, 0], 0.1, -1)
-        self.assertAlmostEqual(camera.x, start_x - 27)
+        self.assertAlmostEqual(camera.x, start_x - 27/1.32)
         self.assertGreater(bottom_height(camera.x, camera.z), 0)
         self.assertAlmostEqual(camera.height, bottom_height(camera.x, camera.z) + 1.6)
         for _ in range(40):
             camera.move([32767, 0, 0, 0], 0.1)
-        self.assertAlmostEqual(camera.x, start_x + 9)
+        self.assertAlmostEqual(camera.x, start_x + 9/1.32)
         self.assertLessEqual(camera.height, 0.8)
         for _ in range(20):
             camera.move([0] * 4, 0.1, -1)
