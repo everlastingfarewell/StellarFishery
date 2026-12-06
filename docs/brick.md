@@ -30,4 +30,17 @@ The CPU framebuffer backend uses no GPU shader passes. Its underwater effect per
 
 Preview the effect with `python -m stellar.handheld --preview underwater.png --height -2 --time 3`, or animate it with `python -m stellar.handheld --window --height -2`. On the device, `/usr/trimui/apps/DEMO/DEMO --height -2 --frames 60` starts a bounded underwater run. Physical display appearance requires user review.
 
-The revised terrain preview passed 13 tests on TG4040. Publication to the authentication feature branch awaits user approval.
+The terrain controls were published in commit `d738c73` on `codex/authentication`. The optimized renderer passed all 16 regression tests locally and on TG4040.
+
+The frame-rate optimization shades only visible water, caches view-dependent colors and bilinear sampling weights, and combines the two surface slopes into the single directional value used by lighting before the FFT. Terrain intersections visit nearby strips first and discard rays already blocked by nearer terrain. Above-water terrain queries restrict work to beach candidates. Underwater frames update only animated caustic pixels. BGRA channel packing happens at the internal resolution before scaling.
+
+On the TG4040, a controlled 60-frame comparison per case included scaling, pixel packing, framebuffer-offset queries, and framebuffer writes. Each case started at x = 8, z = -12, height 0.8 metres above water or -2 metres underwater. Moving cases advanced z by 0.1 metres and yaw by 0.01 radians per frame. These are bounded benchmarks; performance varies with the view and device load.
+
+| View | Previous FPS | Optimized FPS |
+| --- | ---: | ---: |
+| Surface, stationary | 9.04 | 29.11 |
+| Surface, moving | 3.36 | 8.17 |
+| Underwater, stationary | 26.68 | 30.66 |
+| Underwater, moving | 8.50 | 9.83 |
+
+Frame packing matches the original output byte-for-byte. Across 21 sampled rendered views/times, numerical reordering and float32 terrain arithmetic caused small differences at sand and caustic sampling boundaries, with a worst mean absolute channel difference below 0.007 on the 0–255 scale. Internal rendering remains 192 × 144. The surface mode still uses the shared spectral waves, and underwater mode keeps the single-texture budget and float16 color/UV operations.

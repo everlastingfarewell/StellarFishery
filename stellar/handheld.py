@@ -26,45 +26,75 @@ def shore_segment(z):
     left = SHORE_OFFSETS[segment % len(SHORE_OFFSETS)]
     right = SHORE_OFFSETS[(segment + 1) % len(SHORE_OFFSETS)]
     gradient = (right - left) / SHORE_SPACING
-    shore = left + gradient * (np.asarray(z) - segment * SHORE_SPACING)
+    shore = left + gradient * (np.asarray(z) % SHORE_SPACING)
     return shore, gradient
 
 
 def bottom_height(x, z=0):
     shore, gradient = shore_segment(z)
     offshore = np.asarray(x) - shore
-    slope = np.where(offshore >= 0, SEABED_SLOPE, BEACH_SLOPE)
+    slope = np.where(offshore >= 0, np.float32(SEABED_SLOPE), np.float32(BEACH_SLOPE))
     return np.minimum(-slope * offshore / np.sqrt(1 + gradient * gradient), MAX_BEACH_HEIGHT)
 
 
-def terrain_hit(camera, down, right, forward=None, limit=250):
+def terrain_hit(camera, down, right, forward=None, limit=250, beach_only=False):
     """Intersect planar shore/seabed facets with shared polygon edges."""
     if forward is None:
         forward = np.zeros_like(down)
+    shape = down.shape
+    output = np.full(shape, np.inf, dtype=np.float32)
+    if beach_only:
+        # Land is always on the inland side of the largest shoreline offset.
+        selected = np.flatnonzero(np.minimum(camera.x, camera.x + right * limit) <= SHORE_OFFSETS.max())
+    else:
+        selected = np.arange(down.size)
+    if not selected.size:
+        return output
+    down, right, forward = down.ravel()[selected], right.ravel()[selected], forward.ravel()[selected]
     end_z = camera.z + forward * limit
     first = math.floor(min(camera.z, float(end_z.min())) / SHORE_SPACING)
     last = math.floor(max(camera.z, float(end_z.max())) / SHORE_SPACING)
     hit = np.full(down.shape, np.inf, dtype=np.float32)
-    for segment in range(first, last + 1):
+    inverse_forward = np.divide(1, forward, out=np.zeros_like(forward), where=forward != 0)
+    origin_segment = math.floor(camera.z / SHORE_SPACING)
+    # Near strips establish hits first. Far strips only examine rays that can
+    # reach them before an existing hit, avoiding full-image work per facet.
+    for segment in sorted(range(first, last + 1), key=lambda value: abs(value - origin_segment)):
         start_z = segment * SHORE_SPACING
+        t0 = (start_z - camera.z) * inverse_forward
+        t1 = (start_z + SHORE_SPACING - camera.z) * inverse_forward
+        enter, leave = np.minimum(t0, t1), np.maximum(t0, t1)
+        in_strip = (forward != 0) & (leave >= 0) & (enter <= np.minimum(hit, limit))
+        if start_z <= camera.z <= start_z + SHORE_SPACING:
+            in_strip |= forward == 0
+        active = np.flatnonzero(in_strip)
+        if not active.size:
+            continue
+        d, r, f = down[active], right[active], forward[active]
         shore, gradient = shore_segment(start_z)
+        shore, gradient = float(shore), float(gradient)
         offset = camera.x - shore - gradient * (camera.z - start_z)
-        for offshore, slope in ((False, BEACH_SLOPE), (True, SEABED_SLOPE)):
+        projected = r - gradient * f
+        nearest = hit[active]
+        surfaces = ((False, BEACH_SLOPE),) if beach_only else ((False, BEACH_SLOPE), (True, SEABED_SLOPE))
+        for offshore, slope in surfaces:
             slope /= math.sqrt(1 + gradient * gradient)
-            denominator = down - slope * (right - gradient * forward)
+            denominator = d - slope * projected
             travel = (camera.height + slope * offset) / np.where(abs(denominator) > 1e-8, denominator, 1e-8)
-            z = camera.z + travel * forward
-            side = offset + travel * (right - gradient * forward)
+            z = camera.z + travel * f
+            side = offset + travel * projected
             valid = ((travel > 0) & (travel <= limit) & (z >= start_z)
                      & (z <= start_z + SHORE_SPACING) & ((side >= 0) if offshore else
                      ((side <= 0) & (-slope * side <= MAX_BEACH_HEIGHT))))
-            hit = np.minimum(hit, np.where(valid, travel, np.inf))
+            nearest = np.minimum(nearest, np.where(valid, travel, np.inf))
+        hit[active] = nearest
     # Inland plateau uses the same height cap as camera collision.
     travel = (camera.height - MAX_BEACH_HEIGHT) / np.where(abs(down) > 1e-8, down, 1e-8)
     plateau = bottom_height(camera.x + right * travel, camera.z + forward * travel)
     valid = (travel > 0) & (travel <= limit) & (plateau >= MAX_BEACH_HEIGHT)
     hit = np.minimum(hit, np.where(valid, travel, np.inf))
-    return hit
+    output.ravel()[selected] = hit
+    return output
 
 
 def caustic_strength(depth, distance):
@@ -93,7 +123,7 @@ class Camera:
         values = np.clip(np.asarray(axes, dtype=float) / 32767, -1, 1)
         values = np.sign(values) * np.maximum(np.abs(values) - 0.15, 0) / 0.85
         left_x, left_y, right_x, right_y = values
-        seconds = min(max(seconds, 0), 0.1)
+        seconds = min(max(seconds, 0), 0.25)
         self.height += vertical * 4.5 * seconds
         self.yaw = (self.yaw + right_x * 1.4 * seconds + math.pi) % (2 * math.pi) - math.pi
         self.pitch = float(np.clip(self.pitch - right_y * seconds, -1.2, 1.2))
@@ -146,6 +176,12 @@ class Ocean:
     def display_frame(self, seconds, size):
         return self.frame(seconds).resize(size, Image.Resampling.NEAREST)
 
+    def framebuffer_bytes(self, seconds, size):
+        # Pack channels at internal resolution before enlarging to the display.
+        frame = self.frame(seconds)
+        bgra = frame.convert("RGBA").tobytes("raw", "BGRA")
+        return Image.frombytes("RGBA", frame.size, bgra).resize(size, Image.Resampling.NEAREST).tobytes()
+
     def __init__(self, width, height):
         self.camera = Camera()
         self.view = None
@@ -159,7 +195,9 @@ class Ocean:
         self.omega = []
         for length in LENGTHS:
             kx, kz = np.meshgrid(k / length, k / length)
-            self.slopes.append(1j * np.stack((kx, kz)))
+            # Lighting only uses 2*slope_x + slope_z. Linearity lets one FFT
+            # and one interpolation replace the two separate slope channels.
+            self.slopes.append(1j * (2 * kx + kz))
             self.omega.append(np.sqrt(9.81 * np.hypot(kx, kz)))
         self.update_view()
 
@@ -188,7 +226,7 @@ class Ocean:
         self.sky_color = np.stack((133 - 96*down, 171 - 46*down, 192 - 38*down), axis=-1)
         right = self.ray_right * math.cos(camera.yaw) + forward * math.sin(camera.yaw)
         world_forward = forward * math.cos(camera.yaw) - self.ray_right * math.sin(camera.yaw)
-        land_distance = terrain_hit(camera, down, right, world_forward)
+        land_distance = terrain_hit(camera, down, right, world_forward, beach_only=True)
         land_x = camera.x + right * np.minimum(land_distance, 10000)
         self.land = np.isfinite(land_distance) & ((land_distance < distance) | self.sky)
         land_z = camera.z + (forward * math.cos(camera.yaw) - self.ray_right * math.sin(camera.yaw)) * np.minimum(land_distance, 10000)
@@ -196,11 +234,26 @@ class Ocean:
         self.land_color = grain[..., None] * np.array((186, 169, 126), dtype=np.float32)
         land_fog = np.clip(land_distance / 250, 0, 1)[..., None]
         self.land_color = self.land_color * (1 - land_fog) + self.sky_color * land_fog
+        self.water_pixels = ~(self.sky | self.land) & (self.depth > 0)
+        background = np.array((186, 169, 126)) * self.haze[..., None] + self.sky_color * (1 - self.haze[..., None])
+        background[self.sky] = self.sky_color[self.sky]
+        background[self.land] = self.land_color[self.land]
+        self.background = np.clip(background, 0, 255).astype(np.uint8)
+        self.water_haze = self.haze[self.water_pixels, None]
+        self.water_sky = self.sky_color[self.water_pixels] * (1 - self.water_haze)
+        shallow = np.exp(-self.depth[self.water_pixels] * 0.85)
+        self.water_base = np.stack((9 + 56*shallow, 46 + 85*shallow, 61 + 36*shallow), axis=-1)
+        x, z = x[self.water_pixels], z[self.water_pixels]
         self.samples = []
         for length in LENGTHS:
             u, v = (x % length) * SIZE / length, (z % length) * SIZE / length
             i, j = np.floor(u).astype(int), np.floor(v).astype(int)
-            self.samples.append((i % SIZE, j % SIZE, (u-i).astype(np.float32), (v-j).astype(np.float32)))
+            u, v = (u-i).astype(np.float32), (v-j).astype(np.float32)
+            i, j = i % SIZE, j % SIZE
+            indices = (j*SIZE+i, j*SIZE+(i+1)%SIZE,
+                       ((j+1)%SIZE)*SIZE+i, ((j+1)%SIZE)*SIZE+(i+1)%SIZE)
+            weights = ((1-u)*(1-v), u*(1-v), (1-u)*v, u*v)
+            self.samples.append((indices, weights))
 
     def update_underwater_view(self, down, forward):
         """Cache curved seabed intersections and the flat water ceiling."""
@@ -233,6 +286,9 @@ class Ocean:
         strength = caustic_strength(np.clip(-bottom_height(ground_x, ground_z), 0, 1000), np.minimum(distance, 32))
         self.caustic_pixels = bed & (fog < 1) & (strength > 0)
         self.caustic_fade = strength[self.caustic_pixels]
+        self.underwater_background = np.clip(self.underwater_base + self.underwater_fog, 0, 255).astype(np.uint8)
+        self.caustic_base = self.underwater_base[self.caustic_pixels]
+        self.caustic_fog = self.underwater_fog[self.caustic_pixels]
         travel = distance[self.caustic_pixels]
         x = camera.x + (self.ray_right[self.caustic_pixels] * math.cos(camera.yaw)
                         + forward[self.caustic_pixels] * math.sin(camera.yaw)) * travel
@@ -248,36 +304,32 @@ class Ocean:
         v = (self.caustic_v + np.float16((seconds * 0.018) % 1)) % np.float16(1)
         pattern = self.caustics[(v * height).astype(np.intp), (u * width).astype(np.intp)]
         factor = 1 + (np.float16(-0.22) + pattern.astype(np.float16) * np.float16(0.8 / 255)) * self.caustic_fade
-        color = self.underwater_base.copy()
-        color[self.caustic_pixels] *= factor[:, None]
-        color += self.underwater_fog
-        return Image.fromarray(np.clip(color, 0, 255).astype(np.uint8))
+        lit = self.caustic_base * factor[:, None]
+        lit += self.caustic_fog
+        color = self.underwater_background.copy()
+        color[self.caustic_pixels] = np.clip(lit, 0, 255).astype(np.uint8)
+        return Image.fromarray(color)
 
     def frame(self, seconds):
         self.update_view()
         if self.camera.height < 0:
             return self.underwater_frame(seconds)
-        slopes = np.zeros((2, *self.depth.shape), dtype=np.float32)
+        if not self.water_pixels.any():
+            return Image.fromarray(self.background.copy())
+        slopes = np.zeros(self.water_base.shape[0], dtype=np.float32)
         for mode, omega, gradient, sample in zip(self.modes, self.omega, self.slopes, self.samples):
             phased = mode * np.exp(-1j * omega * seconds)
             # Twice the real part includes the conjugate modes used by fft.wgsl.
-            field = 2 * np.fft.ifft2(gradient * phased, norm="forward").real.astype(np.float32)
-            i, j, u, v = sample
-            right, below = (i+1) % SIZE, (j+1) % SIZE
-            top = field[:, j, i]*(1-u) + field[:, j, right]*u
-            bottom = field[:, below, i]*(1-u) + field[:, below, right]*u
-            slopes += top*(1-v) + bottom*v
-        sx, sz = slopes
-        light = np.clip(0.46 + 2*sx + sz, 0, 1)
-        shallow = np.exp(-self.depth * 0.85)
+            field = (2 * np.fft.ifft2(gradient * phased, norm="forward").real).astype(np.float32).ravel()
+            indices, weights = sample
+            for index, weight in zip(indices, weights):
+                slopes += field[index] * weight
+        light = np.clip(0.46 + slopes, 0, 1)
         glint = np.maximum(0, light - 0.72)**2 * 1100
-        water = np.stack((9+56*shallow+23*light, 46+85*shallow+58*light,
-                          61+36*shallow+61*light), axis=-1) + glint[..., None]
-        water[self.depth == 0] = (186, 169, 126)
-        color = water*self.haze[..., None] + self.sky_color*(1-self.haze[..., None])
-        color[self.sky] = self.sky_color[self.sky]
-        color[self.land] = self.land_color[self.land]
-        return Image.fromarray(np.clip(color, 0, 255).astype(np.uint8))
+        water = self.water_base + light[:, None] * np.array((23, 58, 61), dtype=np.float32) + glint[:, None]
+        color = self.background.copy()
+        color[self.water_pixels] = np.clip(water*self.water_haze + self.water_sky, 0, 255).astype(np.uint8)
+        return Image.fromarray(color)
 
 
 def run(frames, initial_height=0.8):
@@ -294,6 +346,10 @@ def run(frames, initial_height=0.8):
             stride = int(source.read())
         ocean = Ocean.for_display(width, height)
         ocean.camera.height = initial_height
+        # Camera movement invalidates the projection for every pixel. Use a
+        # smaller grid while moving so the new view and waves arrive together.
+        moving_ocean = Ocean(128, round(128 * height / width))
+        moving_ocean.camera = ocean.camera
         with mmap.mmap(fb.fileno(), stride * geometry()[3], access=mmap.ACCESS_WRITE) as display:
             stick = os.open("/dev/input/js0", os.O_RDONLY | os.O_NONBLOCK)
             start = time.monotonic()
@@ -307,6 +363,7 @@ def run(frames, initial_height=0.8):
                 print(f"Stick axes LX/LY/RX/RY: {controls.indices}", flush=True)
                 print(f"Height buttons L1/R1: {controls.shoulders}", flush=True)
                 previous = start
+                last_pose = None
                 while frames == 0 or count < frames:
                     while select.select([stick], [], [], 0)[0]:
                         if controls.event(os.read(stick, 8)):
@@ -314,8 +371,12 @@ def run(frames, initial_height=0.8):
                     now = time.monotonic()
                     ocean.camera.move(controls.values, now - previous, controls.vertical)
                     previous = now
-                    image = ocean.display_frame(now-start, (width, height))
-                    raw = image.convert("RGBA").tobytes("raw", "BGRA")
+                    camera = ocean.camera
+                    pose = (camera.x, camera.z, camera.yaw, camera.pitch, camera.height)
+                    renderer = moving_ocean if pose != last_pose else ocean
+                    last_pose = pose
+                    renderer.update_view()
+                    raw = renderer.framebuffer_bytes(time.monotonic()-start, (width, height))
                     x, y = geometry()[4:6]
                     offset = y * stride + x * 4
                     if stride == width * 4:

@@ -206,6 +206,46 @@ class HandheldTests(unittest.TestCase):
         self.assertLess(camera.height, 0)
         self.assertGreaterEqual(camera.height, bottom_height(camera.x, camera.z) + 1.6 - 1e-6)
 
+    def test_framebuffer_packing_preserves_pixels(self):
+        ocean = Ocean.for_display(1024, 768)
+        for x, height in ((0, 0.8), (8, -2), (-40, 5.6)):
+            ocean.camera.x, ocean.camera.height = x, height
+            for size in ((1024, 768), (321, 239)):
+                expected = ocean.display_frame(2, size).convert("RGBA").tobytes("raw", "BGRA")
+                self.assertEqual(ocean.framebuffer_bytes(2, size), expected)
+
+    def test_sky_view_skips_wave_transforms(self):
+        ocean = Ocean.for_display(1024, 768)
+        ocean.camera.x = 8
+        ocean.camera.pitch = 1.2
+        with patch("numpy.fft.ifft2", side_effect=AssertionError("Hidden water FFT")):
+            ocean.frame(1)
+        self.assertFalse(ocean.water_pixels.any())
+
+    def test_terrain_culling_keeps_nearest_surface(self):
+        rng = np.random.default_rng(71)
+        down = rng.uniform(-0.8, 1, (12, 16)).astype(np.float32)
+        right = rng.uniform(-1, 1, down.shape).astype(np.float32)
+        forward = rng.uniform(-1, 1, down.shape).astype(np.float32)
+        for x, z in ((8, -24), (-40, 24), (0, 0)):
+            camera = Camera(x=x, z=z, height=6)
+            hit = terrain_hit(camera, down, right, forward)
+            valid = np.isfinite(hit)
+            t = hit[valid]
+            y = camera.height - down[valid] * t
+            ground = bottom_height(x + right[valid] * t, z + forward[valid] * t)
+            np.testing.assert_allclose(y, ground, atol=0.002)
+            # Every point before the nearest intersection must stay above terrain.
+            for fraction in (0.1, 0.5, 0.9):
+                distance = t * fraction
+                gap = camera.height - down[valid] * distance - bottom_height(
+                    x + right[valid] * distance, z + forward[valid] * distance)
+                self.assertTrue((gap >= -0.002).all())
+            land_hit = terrain_hit(camera, down, right, forward, beach_only=True)
+            on_land = valid.copy()
+            on_land[valid] = ground >= 0
+            np.testing.assert_allclose(land_hit[on_land], hit[on_land], atol=0.002)
+
 
 if __name__ == "__main__":
     unittest.main()
