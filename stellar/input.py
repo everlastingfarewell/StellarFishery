@@ -39,6 +39,7 @@ class Pad:
         self.axes = {}
         self.buttons = set()
         self.activity = {name: 0.0 for name in AXES.values()}
+        self.last = {}
         self._nav = None
         self._nav_time = 0.0
         self.right_pair = ("rx", "ry")
@@ -63,19 +64,30 @@ class Pad:
             elif kind & 0x7F == JS_EVENT_AXIS:
                 if number < len(self.axis_map):
                     name = AXES.get(self.axis_map[number], str(self.axis_map[number]))
+                    previous = self.last.get(name)
                     self.axes[name] = value
-                    self.activity[name] = max(self.activity[name] * 0.995, abs(value))
+                    self.last[name] = value
+                    if previous is not None:
+                        # Movement shows up as changes; axes resting at a rail
+                        # (the triggers sit at -32767) must not count.
+                        self.activity[name] = max(self.activity[name] * 0.98,
+                                                  abs(value - previous) * 0.25)
                     out.append(("axis", name, value))
         return out
 
     def right_stick(self):
-        """The pair that is actually moving, so both stick wirings work."""
+        """The pair that is actually moving; this unit wires it to ABS_Z/RZ."""
         candidates = (("rx", "ry"), ("lz", "rz"))
         best = max(candidates, key=lambda pair: self.activity.get(pair[0], 0)
                    + self.activity.get(pair[1], 0))
-        if max(self.activity.get(best[0], 0), self.activity.get(best[1], 0)) > 2000:
+        if max(self.activity.get(best[0], 0), self.activity.get(best[1], 0)) > 60:
             self.right_pair = best
         return self.right_pair
+
+    @staticmethod
+    def centred(value):
+        """Triggers rest at a rail; anything near ±32767 is not stick input."""
+        return 0 if abs(value) > 31000 else value
 
     def navigation(self, now=None):
         """Up/Down/Left/Right with auto-repeat from the D-pad, then the left stick."""
@@ -118,8 +130,8 @@ class Pad:
 
     def camera_axes(self):
         right_x, right_y = self.right_stick()
-        return [self.axes.get("lx", 0), self.axes.get("ly", 0),
-                self.axes.get(right_x, 0), self.axes.get(right_y, 0)]
+        return [self.centred(self.axes.get("lx", 0)), self.centred(self.axes.get("ly", 0)),
+                self.centred(self.axes.get(right_x, 0)), self.centred(self.axes.get(right_y, 0))]
 
     def height(self):
         return int("r1" in self.buttons) - int("l1" in self.buttons)

@@ -641,6 +641,12 @@ def run(frames, initial_height=0.8):
                             continue
                         if name in ("select", "mode"):
                             return
+                        if name == "f1":
+                            app.quick_record()
+                            continue
+                        if name == "f2":
+                            app.pending_shot.append(True)
+                            continue
                         if name == "y" and not overlay_open:
                             app.ocean.third_person = not app.ocean.third_person
                             continue

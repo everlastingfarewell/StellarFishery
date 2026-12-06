@@ -20,10 +20,13 @@ device cannot read results back (see [brick.md](brick.md)).
 | adjust | up / down | change the value by one step |
 | adjust | left / right | step size ÷2 or ×2 |
 | adjust | A / X | back to the row list |
-| menu | Y | open the on-screen keyboard (rename the selected object) |
+| menu | A on a parameter | adjust with up/down; A again opens the numeric keypad |
+| menu | A on 材质颜色 | colour list (up/down, A applies, X closes) |
 | keyboard | D-pad / A | move and type |
 | keyboard | X or B | close the keyboard (the menu stays open) |
 | browser | D-pad / A / left / X | move, enter or pick, go to parent, close |
+| any | F1 | start/stop recording (shortcut) |
+| any | F2 | screenshot (shortcut) |
 | any | SELECT or MODE | quit |
 
 Button codes reported by `/dev/input/js0` do **not** follow the Linux names on
@@ -39,7 +42,7 @@ the app picks the pair that is actually moving.
 | --- | --- | --- |
 | 1 建模 | 立方体 / 球体 / 圆柱 / 圆锥 / 棱柱 / 棱台 | six primitives, added in front of the camera |
 | 2 存储 | 浏览导入 OBJ / 选择目录 / 导出 OBJ / 清空 / 恢复示例 | OBJ + MTL round trip, folder picker |
-| 3 编辑 | 材质颜色 / 金属度 / 粗糙度 / 纹理样式 | material and procedural texture editing |
+| 3 编辑 | 材质颜色（选择列表）/ 金属度 / 粗糙度 / 纹理样式 | material editing; numbers accept digits and one dot only |
 | 4 变换 | 移动 X/Y/Z / 旋转 Y / 缩放 / 重置 | translate, rotate, scale |
 | 5 光照 | 光源 X/Y/Z / 光强 / 颜色 / 太阳方向 | editable point light plus sun |
 | 6 漫游 | 放大 / 缩小 / 左移 / 右移 / 环绕左 / 环绕右 / 适配选中 | zoom, pan, orbit, zoom to fit |

@@ -14,7 +14,7 @@ from PIL import Image
 
 from . import objio, overlay
 from .handheld import Ocean
-from .keyboard import Browser, Keyboard
+from .keyboard import Browser, Choice, Keyboard
 from .menu import Item, Menu, Page
 from .scene import Scene
 
@@ -76,6 +76,8 @@ class App:
         self.ocean.scene = self.scene
         self.recorder = Recorder()
         self.keyboard = Keyboard()
+        self.keypad = Keyboard()
+        self.choice = Choice()
         self.browser = Browser(APP_DIR)
         self.export_dir = Path(self.app_dir)
         self.menu = build_menu(self)
@@ -119,7 +121,11 @@ class App:
             tuple(round(v, 2) for v in light.sun_direction) in directions else -1
         light.sun_direction = directions[(index + 1) % len(directions)]
 
+    PRIMITIVE_LABELS = {"立方体": "cube", "球体": "sphere", "圆柱": "cylinder",
+                        "圆锥": "cone", "棱柱": "prism", "棱台": "frustum"}
+
     def add_primitive(self, name):
+        name = self.PRIMITIVE_LABELS.get(name, name)
         camera = self.ocean.camera
         forward = np.array([math.sin(camera.yaw), 0, math.cos(camera.yaw)], np.float32)
         spot = np.array([camera.x, 0, camera.z], np.float32) + forward * 3.5
@@ -166,6 +172,22 @@ class App:
                 obj.name = text.strip()
         self.keyboard.open(obj.name, "对象名字", done)
 
+    def edit_colour(self):
+        obj = self.selected()
+        if obj is None:
+            return
+        colours = [(0.80, 0.78, 0.72), (0.85, 0.32, 0.26), (0.28, 0.55, 0.82),
+                   (0.32, 0.72, 0.45), (0.86, 0.72, 0.28), (0.62, 0.44, 0.78),
+                   (0.20, 0.22, 0.25)]
+        options = [("%02x%02x%02x" % tuple(int(v * 255) for v in c), c) for c in colours]
+        def apply(value):
+            obj.material.color = value
+        self.choice.open("材质颜色", options, apply)
+
+    def edit_number(self, title, getter, setter, digits=3):
+        self.keypad.open(f"{getter():.{digits}f}", title,
+                         lambda text: setter(float(text)), mode="number")
+
     def browse_import(self):
         self.browser.open(self.export_dir, self._import_from_path, pick_dirs=False)
 
@@ -184,7 +206,16 @@ class App:
         self.menu.note(f"目录 {path.name}", 0)
 
     def handle_action(self, action, now):
-        """Route one logical input: keyboard, then browser, then menu."""
+        """Route one logical input: overlay, then browser, then menu."""
+        for overlay in (self.keypad, self.choice, self.keyboard):
+            if overlay.active:
+                if action in ("x", "b"):
+                    overlay.close(commit=True) if hasattr(overlay, "text") else overlay.close()
+                elif action == "a":
+                    overlay.confirm()
+                elif action in ("up", "down", "left", "right"):
+                    overlay.move(action)
+                return True
         if self.keyboard.active:
             if action in ("x", "b"):
                 self.keyboard.close()
@@ -202,6 +233,8 @@ class App:
                 self.browser.move(1)
             elif action == "left":
                 self.browser.up()
+            elif action == "right":
+                self.browser.descend()
             elif action == "a":
                 self.browser.confirm()
             return True
@@ -261,6 +294,12 @@ class App:
         self.menu.note("适配选中对象", 0)
 
     # -- recording -------------------------------------------------------
+    def quick_record(self):
+        if self.recorder.recording:
+            self.recorder.stop()
+        else:
+            self.recorder.start()
+
     def screenshot(self, image):
         self.app_dir.mkdir(parents=True, exist_ok=True)
         path = self.app_dir / f"shot-{self.shot_index:03d}.png"
@@ -298,6 +337,10 @@ class App:
                                                       self.hud_text()))
         if self.keyboard.active:
             image = overlay.apply(image, overlay.draw_keyboard(self.keyboard, *self.display_size))
+        if self.keypad.active:
+            image = overlay.apply(image, overlay.draw_keyboard(self.keypad, *self.display_size))
+        if self.choice.active:
+            image = overlay.apply(image, overlay.draw_choice(self.choice, *self.display_size))
         if self.browser.active:
             image = overlay.apply(image, overlay.draw_browser(self.browser, *self.display_size))
         return image
@@ -307,8 +350,8 @@ class App:
 # Menu pages, one per assignment requirement
 # --------------------------------------------------------------------------
 def build_menu(app: App):
-    def item(label, kind="action", run=None, text=None, step=1.0):
-        return Item(label=label, kind=kind, run=run, text=text, step=step)
+    def item(label, kind="action", run=None, text=None, step=1.0, edit=None):
+        return Item(label=label, kind=kind, run=run, text=text, step=step, edit=edit)
 
     def show_obj():
         obj = app.selected()
@@ -333,17 +376,24 @@ def build_menu(app: App):
     ])
 
     editing = Page("编辑", [
-        item("材质颜色", run=app.palette_next, text=lambda: show_obj()),
+        item("材质颜色", run=app.edit_colour, text=lambda: show_obj()),
         item("金属度", kind="param", step=0.1,
              run=lambda d: setattr(app.selected().material, "metallic",
                                    float(np.clip(app.selected().material.metallic + d, 0, 1)))
              if app.selected() else None,
-             text=lambda: f"{app.selected().material.metallic:.2f}" if app.selected() else "-"),
+             text=lambda: f"{app.selected().material.metallic:.2f}" if app.selected() else "-",
+             edit=lambda: app.edit_number(
+                 "金属度", lambda: app.selected().material.metallic,
+                 lambda v: setattr(app.selected().material, "metallic", float(np.clip(v, 0, 1))))),
         item("粗糙度", kind="param", step=0.1,
              run=lambda d: setattr(app.selected().material, "roughness",
                                    float(np.clip(app.selected().material.roughness + d, 0.05, 1)))
              if app.selected() else None,
-             text=lambda: f"{app.selected().material.roughness:.2f}" if app.selected() else "-"),
+             text=lambda: f"{app.selected().material.roughness:.2f}" if app.selected() else "-",
+             edit=lambda: app.edit_number(
+                 "粗糙度", lambda: app.selected().material.roughness,
+                 lambda v: setattr(app.selected().material, "roughness",
+                                   float(np.clip(v, 0.05, 1))))),
         item("纹理样式", run=app.texture_next,
              text=lambda: app.selected().material.texture if app.selected() else "-"),
     ])
@@ -371,15 +421,31 @@ def build_menu(app: App):
 
     lighting = Page("光照", [
         item("光源 X", kind="param", step=0.5, run=light_axis(0),
-             text=lambda: f"{app.scene.light.position[0]:.1f}"),
+             text=lambda: f"{app.scene.light.position[0]:.1f}",
+             edit=lambda: app.edit_number(
+                 "光源 X", lambda: app.scene.light.position[0],
+                 lambda v: setattr(app.scene.light, "position",
+                                   (v, *app.scene.light.position[1:])))),
         item("光源 Y", kind="param", step=0.5, run=light_axis(1),
-             text=lambda: f"{app.scene.light.position[1]:.1f}"),
+             text=lambda: f"{app.scene.light.position[1]:.1f}",
+             edit=lambda: app.edit_number(
+                 "光源 Y", lambda: app.scene.light.position[1],
+                 lambda v: setattr(app.scene.light, "position",
+                                   (app.scene.light.position[0], v,
+                                    app.scene.light.position[2])))),
         item("光源 Z", kind="param", step=0.5, run=light_axis(2),
-             text=lambda: f"{app.scene.light.position[2]:.1f}"),
+             text=lambda: f"{app.scene.light.position[2]:.1f}",
+             edit=lambda: app.edit_number(
+                 "光源 Z", lambda: app.scene.light.position[2],
+                 lambda v: setattr(app.scene.light, "position",
+                                   (*app.scene.light.position[:2], v)))),
         item("光强", kind="param", step=0.1,
              run=lambda d: setattr(app.scene.light, "intensity",
                                    float(np.clip(app.scene.light.intensity + d, 0, 3))),
-             text=lambda: f"{app.scene.light.intensity:.2f}"),
+             text=lambda: f"{app.scene.light.intensity:.2f}",
+             edit=lambda: app.edit_number(
+                 "光强", lambda: app.scene.light.intensity,
+                 lambda v: setattr(app.scene.light, "intensity", float(np.clip(v, 0, 3))))),
         item("颜色", run=app.light_color_next, text=lambda: "%02x%02x%02x" % tuple(
             int(v * 255) for v in app.scene.light.color)),
         item("太阳方向", run=app.sun_next, text=lambda: "%02x%02x%02x" % tuple(

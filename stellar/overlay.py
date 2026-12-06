@@ -186,4 +186,28 @@ def draw_browser(browser, width, height):
                  font=hint, fill=(160, 190, 210, 255))
     if browser.error:
         painter.text((x0 + 20, y1 - 60), browser.error, font=hint, fill=(255, 150, 120, 255))
+    if getattr(browser, "message", ""):
+        painter.text((x0 + 20, y1 - 60), browser.message, font=hint, fill=(255, 210, 120, 255))
+    return image
+
+
+def draw_choice(choice, width, height):
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    painter = ImageDraw.Draw(image)
+    margin = int(width * 0.08)
+    panel_w = int(width * 0.5)
+    row_h = height // 10
+    x0, y0 = margin, margin + height // 6
+    x1, y1 = x0 + panel_w, y0 + row_h * len(choice.options) + 70
+    painter.rounded_rectangle((x0, y0, x1, y1), radius=14, fill=(10, 16, 22, 220),
+                              outline=(200, 180, 120, 220), width=2)
+    title = font(max(18, height // 40))
+    painter.text((x0 + 20, y0 + 10), choice.title, font=title, fill=(240, 220, 160, 255))
+    row_font = font(max(16, int(row_h * 0.5)))
+    for index, (label, _) in enumerate(choice.options):
+        top = y0 + 60 + index * row_h
+        if index == choice.index:
+            painter.rounded_rectangle((x0 + 12, top, x1 - 12, top + row_h - 4),
+                                      radius=8, fill=(90, 76, 30, 235))
+        painter.text((x0 + 26, top + 4), label, font=row_font, fill=(245, 240, 230, 255))
     return image

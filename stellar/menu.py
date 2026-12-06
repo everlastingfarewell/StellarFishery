@@ -17,6 +17,7 @@ class Item:
     run: callable = None          # action: no arguments; param: run(delta)
     text: callable = None         # extra value text, e.g. "1.20 m"
     step: float = 1.0
+    edit: callable = None         # opens a keypad/choice editor for this value
 
     def value_text(self):
         return self.text() if self.text else ""
@@ -94,7 +95,11 @@ class Menu:
                 self.step_scale = min(10.0, self.step_scale * 2)
             elif action == "right":
                 self.step_scale = max(0.125, self.step_scale / 2)
-            elif action in ("a", "x", "b"):
+            elif action == "a":
+                if self.current_item.edit:
+                    self.current_item.edit()
+                self.adjusting = False
+            elif action in ("x", "b"):
                 self.adjusting = False
             return True
         if action == "up":

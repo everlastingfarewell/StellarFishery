@@ -9,10 +9,17 @@ from pathlib import Path
 KEY_ROWS = [
     "1234567890",
     "QWERTYUIOP",
-    "ASDFGHJKL_",
-    "ZXCVBNM.- ",
+    "ASDFGHJKL",
+    "ZXCVBNM.-",
+    "BS OK",
 ]
-SPECIALS = ["BS", "OK"]
+NUMBER_ROWS = [
+    "789",
+    "456",
+    "123",
+    "0.",
+    "BS OK",
+]
 
 
 @dataclass
@@ -23,15 +30,23 @@ class Keyboard:
     active: bool = False
     title: str = "输入名字"
     on_done: callable = None
+    mode: str = "text"
 
-    def open(self, text, title="输入名字", on_done=None):
+    def open(self, text, title="输入名字", on_done=None, mode="text"):
         self.active = True
         self.text = text or ""
         self.title = title
         self.on_done = on_done
+        self.mode = mode
+        self.rows = [list(row.split(" ")) if " " in row else list(row)
+                     for row in (NUMBER_ROWS if mode == "number" else KEY_ROWS)]
         self.pointer = [0, 0]
 
-    def close(self):
+    def close(self, commit=False):
+        """Close; `commit` applies the typed text when it is valid."""
+        if commit and self.on_done:
+            if self.mode != "number" or _is_number(self.text):
+                self.on_done(self.text)
         self.active = False
 
     def move(self, direction):
@@ -51,18 +66,28 @@ class Keyboard:
         return self.rows[row][min(column, len(self.rows[row]) - 1)]
 
     def confirm(self):
-        """Type the highlighted character; returns True when the text is done."""
+        """Type the highlighted key; returns True when the text is committed."""
         key = self.char()
-        if key == " ":
-            self.text += " "
-        elif key == "BS":
+        if key == "BS":
             self.text = self.text[:-1]
         elif key == "OK":
+            if self.mode == "number":
+                try:
+                    float(self.text)
+                except ValueError:
+                    return False          # refuse non-numeric text
             if self.on_done:
                 self.on_done(self.text)
             self.active = False
             return True
+        elif key == " ":
+            self.text += " "
         else:
+            if self.mode == "number":
+                if len(key) != 1 or not (key.isdigit() or key == "."):
+                    return False
+                if key == "." and "." in self.text:
+                    return False
             self.text += key
         return False
 
@@ -99,9 +124,12 @@ class Browser:
         self.entries = entries[:200]
         self.index = min(self.index, max(0, len(self.entries) - 1))
 
+    message: str = ""
+
     def move(self, delta):
         if self.entries:
             self.index = (self.index + delta) % len(self.entries)
+            self.message = ""
 
     def current(self):
         return self.entries[self.index] if self.entries else None
@@ -126,3 +154,57 @@ class Browser:
     def up(self):
         if self.path.parent != self.path:
             self.refresh(self.path.parent)
+            self.message = ""
+
+    def descend(self):
+        """A moves one level down when the highlighted entry is a folder."""
+        entry = self.current()
+        if entry is None:
+            self.message = "没有下一级了"
+            return False
+        if not entry.is_dir():
+            self.message = "没有下一级了"
+            return False
+        self.refresh(entry)
+        return True
+
+
+def _is_number(text):
+    try:
+        float(text)
+        return True
+    except ValueError:
+        return False
+
+
+@dataclass
+class Choice:
+    """A short list of named options, e.g. material colours."""
+    title: str = ""
+    options: list = field(default_factory=list)
+    index: int = 0
+    active: bool = False
+    on_pick: callable = None
+
+    def open(self, title, options, on_pick=None):
+        self.title = title
+        self.options = options
+        self.index = 0
+        self.on_pick = on_pick
+        self.active = True
+
+    def close(self):
+        self.active = False
+
+    def move(self, direction):
+        if self.options:
+            if direction == "up":
+                self.index = (self.index - 1) % len(self.options)
+            elif direction == "down":
+                self.index = (self.index + 1) % len(self.options)
+
+    def confirm(self):
+        if self.options and self.on_pick:
+            self.on_pick(self.options[self.index][1])
+        self.active = False
+        return True
