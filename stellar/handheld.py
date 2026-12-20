@@ -681,6 +681,12 @@ def run(frames, initial_height=0.8):
                             elif name in ("x", "b"):
                                 app.placement_cancel()
                             continue
+                        if not overlay_open and name == "b":
+                            app.fire_weapon()
+                            continue
+                        if not overlay_open and name == "x":
+                            app.interact_or_switch()
+                            continue
                         app.handle_action(name, now)
                         overlay_open = app.has_overlay()
 
@@ -695,8 +701,7 @@ def run(frames, initial_height=0.8):
                         if direction:
                             app.handle_action(direction, now)
                     else:
-                        app.ocean.camera.move(pad.camera_axes(), dt,
-                                              pad.height(), app.ocean.third_person)
+                        app.move_camera_with_collision(pad.camera_axes(), dt, pad.height())
 
                     camera = app.ocean.camera
                     pose = (camera.x, camera.z, camera.yaw, camera.pitch,
@@ -718,7 +723,7 @@ def run(frames, initial_height=0.8):
                         renderer.show_light = False
                         raw = renderer.framebuffer_bytes(now - start, (width, height))
                     else:
-                        image = app.frame(now - start, moving=moved)
+                        image = app.frame(now - start, moving=moved, dt=dt)
                         if app.pending_shot:
                             app.pending_shot.clear()
                             app.screenshot()
@@ -803,6 +808,12 @@ def window(height=0.8):
         if key in ("return", "space", "m"):
             app.handle_action("a", now)
             return
+        if key == "j":
+            app.fire_weapon()
+            return
+        if key == "k":
+            app.interact_or_switch()
+            return
         pressed.add(key)
 
     def on_key_release(event):
@@ -827,7 +838,7 @@ def window(height=0.8):
             placing_moved = (app.placing.transform.position,
                              app.placing.transform.rotation) != before_p
         elif not app.has_overlay():
-            app.ocean.camera.move([lx, ly, rx, ry], dt, vert, app.ocean.third_person)
+            app.move_camera_with_collision([lx, ly, rx, ry], dt, vert)
 
         cam = app.ocean.camera
         pose = (cam.x, cam.z, cam.yaw, cam.pitch, cam.height, cam.look_offset)
@@ -837,7 +848,7 @@ def window(height=0.8):
         app.ocean.walking = last_pose[0] is not None and pose[:2] != last_pose[0][:2]
         last_pose[0] = pose
 
-        image = app.frame(now - start, moving=moved)
+        image = app.frame(now - start, moving=moved, dt=dt)
         if app.pending_shot:
             app.pending_shot.clear()
             app.screenshot()

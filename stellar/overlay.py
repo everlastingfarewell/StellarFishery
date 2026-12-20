@@ -41,21 +41,25 @@ def font(size):
     return chosen
 
 
-def state_key(menu, hud, width, height):
+def state_key(menu, hud, width, height, game_hud="", crosshair=False):
     values = tuple(item.value_text() if item else "" for _, item in menu.visible())
     return (width, height, menu.open, menu.adjusting, menu.page, menu.index, values,
-            hud, menu.message, menu.step_scale)
+            hud, menu.message, menu.step_scale, game_hud, bool(crosshair))
 
 
-def draw(menu, width, height, hud, force=False):
+def draw(menu, width, height, hud, force=False, game_hud="", crosshair=False):
     """Return an RGBA overlay image for the current state (cached)."""
-    key = state_key(menu, hud, width, height)
+    key = state_key(menu, hud, width, height, game_hud, crosshair)
     if not force and _cache["key"] == key and _cache["image"] is not None:
         return _cache["image"]
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     painter = ImageDraw.Draw(image)
     margin = int(width * 0.03)
     _hud(painter, hud, margin, height)
+    if game_hud:
+        _game_hud(painter, game_hud, width, margin, height)
+    if crosshair and not menu.open:
+        _crosshair(painter, width, height)
     if menu.open:
         _panel(painter, menu, width, height, margin)
     elif menu.message:
@@ -80,6 +84,41 @@ def _hud(painter, hud, margin, height):
     painter.rounded_rectangle((margin, margin, margin + box[2] + 24, margin + box[3] + 20),
                               radius=10, fill=(0, 0, 0, 145))
     painter.text((margin + 12, margin + 8), hud, font=title, fill=(240, 245, 240, 255))
+
+
+def _game_hud(painter, game_hud, width, margin, height):
+    """Compact How-to-Fish status bar on top-right (weapon, ammo, coins, mission)."""
+    f = font(max(13, height // 48))
+    lines = game_hud.split("\n")
+    max_w = 0
+    line_h = 0
+    for ln in lines:
+        b = painter.textbbox((0, 0), ln, font=f)
+        max_w = max(max_w, b[2] - b[0])
+        line_h = max(line_h, b[3] - b[1] + 6)
+    pad_x, pad_y = 14, 8
+    x1 = width - margin
+    x0 = max(margin, x1 - max_w - pad_x * 2)
+    y0 = margin
+    y1 = y0 + line_h * len(lines) + pad_y * 2
+    painter.rounded_rectangle((x0, y0, x1, y1), radius=10, fill=(8, 20, 28, 165),
+                              outline=(100, 200, 210, 160), width=1)
+    for i, ln in enumerate(lines):
+        col = (255, 232, 145, 255) if i == 0 else (180, 235, 235, 255)
+        painter.text((x0 + pad_x, y0 + pad_y + i * line_h), ln, font=f, fill=col)
+
+
+def _crosshair(painter, width, height):
+    """Clean aiming reticle centered at screen (W/2, H/2)."""
+    cx, cy = width // 2, height // 2
+    r = max(7, height // 80)
+    gap = max(3, r // 2)
+    col = (140, 245, 250, 210)
+    painter.line((cx - r - gap, cy, cx - gap, cy), fill=col, width=2)
+    painter.line((cx + gap, cy, cx + r + gap, cy), fill=col, width=2)
+    painter.line((cx, cy - r - gap, cx, cy - gap), fill=col, width=2)
+    painter.line((cx, cy + gap, cx, cy + r + gap), fill=col, width=2)
+    painter.ellipse((cx - 2, cy - 2, cx + 2, cy + 2), fill=(255, 225, 110, 230))
 
 
 def _toast(painter, message, width, height, margin):

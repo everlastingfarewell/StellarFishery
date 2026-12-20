@@ -15,10 +15,12 @@ import numpy as np
 from PIL import Image
 
 from . import objio, overlay
+from .game import RECIPES, WEAPONS, FisheryGame
 from .handheld import Ocean, bottom_height
 from .keyboard import Browser, Choice, Keyboard
 from .menu import Item, Menu, Page
-from .scene import Scene
+from .nurbs import NURBS_PRESETS, nurbs_mesh
+from .scene import Scene, SceneObject, Transform
 
 APP_DIR = Path(os.environ.get("STELLAR_APP_DIR", "/mnt/UDISK/Apps/StellarFishery"))
 OBJECT_DIR = APP_DIR / "shots"
@@ -144,6 +146,8 @@ class App:
         self.scene = Scene()
         self.ocean.scene = self.scene
         self.moving_ocean.scene = self.scene
+        self.game = FisheryGame(bottom_height)
+        self.gpu_renderer = None        # optional GpuWorldRenderer for WebRTC Route B
         self.recorder = Recorder()
         self.keyboard = Keyboard()
         self.keypad = Keyboard()
@@ -276,6 +280,128 @@ class App:
         def pick(sides):
             self.add_primitive(prim_key, sides=sides)
         self.choice.open(title, SIDES_OPTIONS, pick)
+
+    # -- NURBS surface modelling (高级项 1) ------------------------------
+    def add_nurbs(self, preset="sail"):
+        camera = self.ocean.camera
+        fx, fz = math.sin(camera.yaw), math.cos(camera.yaw)
+        sx = float(camera.x + fx * 3.8)
+        sz = float(camera.z + fz * 3.8)
+        ground = float(bottom_height(sx, sz))
+        sy = max(ground + 0.5, camera.height - 0.3) if camera.height < 0 else max(0.7, ground + 0.7)
+        mesh, surf = nurbs_mesh(preset)
+        obj = SceneObject(
+            name=f"nurbs_{preset}{self.scene._next_name}",
+            mesh=mesh,
+            transform=Transform((sx, sy, sz), (0.0, 0.0, 0.0), (1.0, 1.0, 1.0)),
+            primitive="nurbs",
+            nurbs=surf,
+        )
+        obj.material.color = (0.90, 0.64, 0.52)
+        obj.material.roughness = 0.28
+        obj.material.metallic = 0.20
+        self.scene._next_name += 1
+        self.scene.objects.append(obj)
+        self.scene.selected = len(self.scene.objects) - 1
+        self.placing = obj
+        self._placing_third = self.ocean.third_person
+        self.ocean.third_person = False
+        self.moving_ocean.third_person = False
+        self.menu.open = False
+        self.note("左摇杆：左右/上下   右摇杆：旋转/前后   A 确认   X 取消", pinned=True)
+
+    def choose_nurbs_preset(self):
+        self.choice.open("选择 NURBS 曲面", NURBS_PRESETS, lambda p: self.add_nurbs(p))
+
+    def _selected_nurbs(self):
+        obj = self.selected()
+        if obj is None or obj.nurbs is None:
+            return None, None
+        return obj, obj.nurbs
+
+    def cycle_nurbs_cp(self):
+        obj, surf = self._selected_nurbs()
+        if surf is None:
+            self.note("请先选中一个 NURBS 曲面")
+            return
+        cp = surf.cycle_cp(1)
+        self.note(f"控制点 CP{cp}")
+
+    def adjust_nurbs_height(self, delta):
+        obj, surf = self._selected_nurbs()
+        if surf is None:
+            self.note("请先选中一个 NURBS 曲面")
+            return
+        surf.adjust_cp_height(delta)
+        obj.mesh = surf.tessellate()
+
+    def adjust_nurbs_weight(self, delta):
+        obj, surf = self._selected_nurbs()
+        if surf is None:
+            self.note("请先选中一个 NURBS 曲面")
+            return
+        surf.adjust_cp_weight(delta)
+        obj.mesh = surf.tessellate()
+
+    # -- Collision & How to Fish gameplay helpers ------------------------
+    def move_camera_with_collision(self, axes, dt, vertical=0):
+        cam = self.ocean.camera
+        old_x, old_z = cam.x, cam.z
+        cam.move(axes, dt, vertical, self.ocean.third_person)
+        if self.game.collision_enabled and (cam.x != old_x or cam.z != old_z):
+            nx, nz = self.game.resolve_collision(
+                old_x, old_z, cam.x, cam.z, cam.height, scene=self.scene
+            )
+            cam.x, cam.z = nx, nz
+            cam.constrain()
+
+    def toggle_collision(self):
+        self.game.collision_enabled = not self.game.collision_enabled
+        self.note("3D 碰撞检测: 开" if self.game.collision_enabled else "3D 碰撞检测: 关")
+
+    def goto_camp(self):
+        cam = self.ocean.camera
+        cam.x, cam.z = -1.8, -15.5
+        cam.yaw, cam.pitch, cam.look_offset = -0.50, -0.02, 0.0
+        cam.max_height = 2.0
+        cam.height = 1.8
+        cam.constrain()
+        self.note("已传送至海岸渔场营地")
+
+    def goto_reef(self):
+        cam = self.ocean.camera
+        cam.x, cam.z = 7.5, -13.0
+        cam.yaw, cam.pitch, cam.look_offset = 0.25, -0.04, 0.0
+        cam.max_height = 0.8
+        cam.height = -1.6
+        cam.constrain()
+        self.note("已潜入水下鱼群区")
+
+    def fire_weapon(self):
+        if self.game.enabled:
+            self.game.fire(self.ocean.camera, self._now or time.monotonic())
+
+    def interact_or_switch(self):
+        now = self._now or time.monotonic()
+        if not self.game.interact_nearby(self.ocean.camera, now):
+            self.game.cycle_weapon(now)
+
+    def choose_recipe_cook(self):
+        options = [
+            (f"{r['name']} ({r['value']}金)", r["id"])
+            for r in RECIPES
+        ]
+        self.choice.open("选择加工料理", options, lambda rid: self.game.cook_recipe(rid, self._now or time.monotonic()))
+
+    def game_hud_text(self):
+        if not self.game.enabled:
+            return ""
+        wname = WEAPONS[self.game.weapon]["name"]
+        raw_cnt = sum(self.game.raw_fish.values())
+        cook_cnt = sum(self.game.cooked.values())
+        line1 = f"{wname} 弹:{self.game.ammo}  金:{self.game.coins}  生鱼:{raw_cnt}  料理:{cook_cnt}"
+        line2 = self.game.mission_summary()
+        return f"{line1}\n{line2}"
 
     def placement_step(self, axes, seconds):
         """Move and turn the object being placed in camera-relative directions."""
@@ -656,13 +782,34 @@ class App:
         record = " REC" if self.recorder.recording else ""
         return f"{mode}{record}  {name}  光:{light.intensity:.1f}  {self.fps:.0f}fps"
 
-    def frame(self, seconds, moving=False):
-        """Compose one display frame: water + objects + overlay."""
+    def frame(self, seconds, moving=False, dt=0.0):
+        """Compose one display frame: water + objects + game + overlay."""
         self._now = time.monotonic()
         self.menu.tick(self._now)
+        if dt > 0.0 and self.game.enabled:
+            self.game.step(dt, seconds, self._now)
+
+        # Surface contextual game message or station prompt when no menu toast is pinned
+        if not self.menu.open and self.placing is None:
+            if self.game.banner_text and self._now <= self.game.banner_until:
+                self.menu.note(self.game.banner_text, self._now)
+            elif not self.menu.message and self.game.enabled:
+                _, prompt = self.game.nearby_station(self.ocean.camera)
+                if prompt:
+                    self.menu.note(prompt, self._now)
 
         if self.recorder.playing and self.recorder.frames:
             internal = self.recorder.next_frame(None)
+            image = internal.resize(self.display_size, Image.Resampling.NEAREST)
+        elif self.gpu_renderer is not None:
+            image = self.gpu_renderer.render_image(
+                self.ocean.camera, self.scene, seconds,
+                game=self.game if self.game.enabled else None,
+                third_person=self.ocean.third_person,
+                highlight_selected=(self.menu.open or self.placing is not None),
+                show_light=(self.menu.open and self.menu.current_page.title == "光照"),
+            )
+            self.recorder.capture(image.resize((320, 240), Image.Resampling.BILINEAR), self._now)
         else:
             renderer = self.moving_ocean if moving else self.ocean
             renderer.third_person = self.ocean.third_person
@@ -671,12 +818,19 @@ class App:
             renderer.show_light = self.menu.open and self.menu.current_page.title == "光照"
             internal = renderer.frame(seconds)
             self.recorder.capture(internal, self._now)
+            image = internal.resize(self.display_size, Image.Resampling.NEAREST)
 
-        image = internal.resize(self.display_size, Image.Resampling.NEAREST)
         self.clean_frame = image.copy()
-        if self.has_overlay() or self.menu.message or self.recorder.recording or self.recorder.playing:
-            image = overlay.apply(image, overlay.draw(self.menu, *self.display_size,
-                                                      self.hud_text()))
+        show_game_hud = self.game.enabled and (self.gpu_renderer is not None or self.menu.open)
+        if (self.has_overlay() or self.menu.message or self.recorder.recording
+                or self.recorder.playing or show_game_hud):
+            image = overlay.apply(image, overlay.draw(
+                self.menu, *self.display_size, self.hud_text(),
+                game_hud=self.game_hud_text() if show_game_hud else "",
+                crosshair=(self.game.enabled and not self.ocean.third_person
+                           and self.placing is None and not self.has_overlay()
+                           and self.gpu_renderer is not None),
+            ))
         if self.keyboard.active:
             image = overlay.apply(image, overlay.draw_keyboard(self.keyboard, *self.display_size))
         if self.keypad.active:
@@ -705,6 +859,15 @@ def build_menu(app: App):
         item("圆锥", run=lambda: app.add_primitive("cone")),
         item("多面棱柱", run=lambda: app.choose_polygon_primitive("prism", "选择棱柱边数")),
         item("多面棱台", run=lambda: app.choose_polygon_primitive("frustum", "选择棱台边数")),
+        item("NURBS 曲面", run=app.choose_nurbs_preset, text=lambda: "4种曲面"),
+        item("NURBS 控制点", run=app.cycle_nurbs_cp,
+             text=lambda: str(app.selected().nurbs.selected_cp) if (app.selected() and app.selected().nurbs) else "-"),
+        item("控制点高度 Y", kind="param", step=0.2, run=app.adjust_nurbs_height,
+             text=lambda: f"{app.selected().nurbs.control_points[app.selected().nurbs.selected_cp][1]:.2f}"
+             if (app.selected() and app.selected().nurbs) else "-"),
+        item("控制点权重 W", kind="param", step=0.2, run=app.adjust_nurbs_weight,
+             text=lambda: f"{app.selected().nurbs.weights[app.selected().nurbs.selected_cp]:.2f}"
+             if (app.selected() and app.selected().nurbs) else "-"),
         item("切换对象", run=app.select_next, text=show_obj),
         item("重命名对象", run=app.rename_selected, text=lambda: app.selected().name if app.selected() else "-"),
         item("删除对象", run=app.delete_selected, text=lambda: str(len(app.scene.objects))),
@@ -869,6 +1032,10 @@ def build_menu(app: App):
         item("环绕右 (Orbit R)", run=lambda: app.orbit(-20)),
         item("适配选中 (Fit)", run=lambda: app.zoom_to_fit(fit_all=False)),
         item("适配全场景", run=lambda: app.zoom_to_fit(fit_all=True)),
+        item("3D 碰撞检测", run=app.toggle_collision,
+             text=lambda: "开" if app.game.collision_enabled else "关"),
+        item("去海岸营地", run=app.goto_camp),
+        item("潜入鱼群区", run=app.goto_reef),
         item("重置视角", run=app.reset_view),
     ])
 
@@ -898,8 +1065,28 @@ def build_menu(app: App):
         item("截屏 (无菜单)", run=lambda: app.pending_shot.append(True),
              text=lambda: f"shot-{app.shot_index:03d}.png"),
     ])
+
+    fishery = Page("渔场", [
+        item("交付任务/卖鱼", run=lambda: app.game.deliver_or_sell(app._now or time.monotonic()),
+             text=lambda: f"{app.game.coins}金"),
+        item("营地加工烹饪", run=app.choose_recipe_cook,
+             text=lambda: f"生鱼{sum(app.game.raw_fish.values())}"),
+        item("补充弹药 (+12)", run=lambda: app.game.buy_ammo(app._now or time.monotonic()),
+             text=lambda: f"弹:{app.game.ammo}"),
+        item("切换武器", run=lambda: app.game.cycle_weapon(app._now or time.monotonic()),
+             text=lambda: WEAPONS[app.game.weapon]["name"]),
+        item("解锁 散弹鱼枪", run=lambda: app.game.unlock_weapon("scatter", app._now or time.monotonic()),
+             text=lambda: "已拥有" if "scatter" in app.game.unlocked else "80金"),
+        item("解锁 震荡鱼雷", run=lambda: app.game.unlock_weapon("shock", app._now or time.monotonic()),
+             text=lambda: "已拥有" if "shock" in app.game.unlocked else "160金"),
+        item("渔夫小屋门", run=lambda: (setattr(app.game, "door_open", not app.game.door_open),
+                                     app.note("小屋门已开" if app.game.door_open else "小屋门已关")),
+             text=lambda: "开" if app.game.door_open else "关"),
+        item("当前背包", run=lambda: app.note(f"生鱼:{app.game.raw_summary()} | 料理:{app.game.cooked_summary()}"),
+             text=lambda: f"已捕{app.game.total_caught}"),
+    ])
     app.pending_shot = []
-    return Menu([modelling, storage, editing, transform, lighting, roaming, recording])
+    return Menu([modelling, storage, editing, transform, lighting, roaming, recording, fishery])
 
 
 def _strafe(app, metres):

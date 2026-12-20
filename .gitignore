@@ -9,3 +9,4 @@ dist/
 data/platform.npy
 # Prebuilt SPIR-V is only meaningful once it exists; it is rebuilt by tools/.
 !spv/
+tools/webrtc/bin/

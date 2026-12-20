@@ -355,6 +355,7 @@ class SceneObject:
     material: Material = field(default_factory=Material)
     transform: Transform = field(default_factory=Transform)
     primitive: str = "cube"
+    nurbs: object = None
 
     def world_positions(self):
         m = self.transform.matrix()
