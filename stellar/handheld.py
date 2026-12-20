@@ -240,6 +240,7 @@ class Camera:
     pitch: float = 0.0
     height: float = 0.8
     look_offset: float = 0.0
+    max_height: float = 0.8
 
     def move(self, axes, seconds, vertical=0, third_person=False):
         # Linux joystick values are negative when pushed up or left.
@@ -248,6 +249,8 @@ class Camera:
         left_x, left_y, right_x, right_y = values
         seconds = min(max(seconds, 0), 0.25)
         self.height += vertical * VERTICAL_SPEED * seconds
+        if vertical < 0 and self.height <= 0.8:
+            self.max_height = 0.8
         turn = right_x * 1.4 * seconds
         self.yaw = (self.yaw + turn + math.pi) % (2 * math.pi) - math.pi
         # Let the eye pan before the boom follows. Walking brings the boom
@@ -274,7 +277,7 @@ class Camera:
         floor = float(bottom_height(self.x, self.z)) + 1.6
         # Shallow water and land require head clearance above the sea-level
         # cap. Follow the terrain there without restricting horizontal travel.
-        ceiling = max(0.8, floor)
+        ceiling = max(self.max_height, floor)
         self.height = min(ceiling, max(self.height, floor))
 
 
@@ -331,6 +334,9 @@ class Ocean:
         self.palm_sprites = tuple(np.asarray(palm_sprite(i)) for i in range(16))
         self.trail = WaterTrail()
         self.scene = None
+        self.highlight_selected = False
+        self.show_light = False
+        self.scene_depth = np.full((height, width), np.inf, dtype=np.float32)
         self.third_person = False
         self.walking = False
         self.walkers = [beach_walker(step) for step in (0, 2, -2)]
@@ -380,6 +386,7 @@ class Ocean:
         land_distance = terrain_hit(camera, down, right, world_forward, beach_only=True)
         self.land = np.isfinite(land_distance) & ((land_distance < distance) | self.sky)
         self.water_pixels = ~(self.sky | self.land) & (self.depth > 0)
+        self.scene_depth = np.where(self.land, land_distance, np.inf).astype(np.float32)
         self.background = self.sky_color.astype(np.uint8)
         if self.land.any():
             travel = land_distance[self.land]
@@ -466,6 +473,11 @@ class Ocean:
                        & (~self.water_pixels[area] | (row_depth < water_distance[area])))
             self.background[area][visible] = pixels[...,:3][visible]
             self.water_pixels[area][visible] = False
+            if self.scene_depth.shape == self.sky.shape:
+                palm_depth = np.broadcast_to(row_depth, pixels.shape[:2])
+                self.scene_depth[area][visible] = np.minimum(
+                    self.scene_depth[area][visible], palm_depth[visible]
+                )
 
     def update_underwater_view(self, down, forward):
         """Cache curved seabed intersections and the flat water ceiling."""
@@ -522,7 +534,22 @@ class Ocean:
         color = self.underwater_background.copy()
         color[self.caustic_pixels] = np.clip(lit, 0, 255).astype(np.uint8)
         draw_sea_life(color, self.camera, seconds, bottom_height, self.underwater_distance, self.trail.events)
+        color = self._render_scene(color, self.underwater_distance, underwater=True)
         return Image.fromarray(color)
+
+    def _render_scene(self, color, scene_depth, underwater=False):
+        if self.scene is None or (not self.scene.objects and not self.show_light):
+            return color
+        from .raster import render
+        base = color.astype(np.float32) / 255.0
+        mask = np.zeros(color.shape[:2], bool)
+        render(self.scene, self.camera, self.camera.pitch, color.shape[1],
+               color.shape[0], scene_depth, base, mask,
+               ground_fn=bottom_height,
+               highlight_selected=self.highlight_selected,
+               show_light=self.show_light,
+               underwater=underwater)
+        return np.clip(base * 255, 0, 255).astype(np.uint8)
 
     def frame(self, seconds):
         if self.third_person:
@@ -542,7 +569,8 @@ class Ocean:
             # Sit the camera above the shoulders so the body and the sand at
             # its feet stay in view instead of hiding the ground.
             eye = Camera(player.x+reach*dx, player.z+reach*dz, player.yaw,
-                         max(-1.2, player.pitch - 0.10), player.height + 1.35)
+                         max(-1.2, player.pitch - 0.10), player.height + 1.35,
+                         max_height=max(player.max_height, player.height + 1.35))
             eye.constrain()
             self.camera = eye
             try:
@@ -581,29 +609,21 @@ class Ocean:
         self.update_view()
         if self.camera.height < 0:
             return self.underwater_frame(seconds)
-        if not self.water_pixels.any():
-            return Image.fromarray(self.background.copy())
-        slopes = np.zeros(self.water_base.shape[0], dtype=np.float32)
-        for spectrum, omega, sample in zip(self.slopes, self.omega, self.samples):
-            phased = spectrum * np.exp(-1j * omega * seconds)
-            # Twice the real part includes the conjugate modes used by fft.wgsl.
-            field = (2 * np.fft.ifft2(phased, norm="forward").real).astype(np.float32).ravel()
-            indices, weights = sample
-            for index, weight in zip(indices, weights):
-                slopes += field[index] * weight
-        shade = np.clip(np.rint((.46 + slopes)*32), 0, 32).astype(np.intp)
-        water = self.water_base + WAVE_PALETTE[shade]
-        self.trail.light_surface(water, self.water_coords, seconds)
         color = self.background.copy()
-        color[self.water_pixels] = np.clip(water*self.water_haze + self.water_sky, 0, 255).astype(np.uint8)
-        if self.scene is not None:
-            from .raster import render
-            base = color.astype(np.float32) / 255.0
-            depth = np.full(color.shape[:2], np.inf, np.float32)
-            mask = np.zeros(color.shape[:2], bool)
-            render(self.scene, self.camera, self.camera.pitch, color.shape[1],
-                   color.shape[0], depth, base, mask)
-            color = np.clip(base * 255, 0, 255).astype(np.uint8)
+        if self.water_pixels.any():
+            slopes = np.zeros(self.water_base.shape[0], dtype=np.float32)
+            for spectrum, omega, sample in zip(self.slopes, self.omega, self.samples):
+                phased = spectrum * np.exp(-1j * omega * seconds)
+                # Twice the real part includes the conjugate modes used by fft.wgsl.
+                field = (2 * np.fft.ifft2(phased, norm="forward").real).astype(np.float32).ravel()
+                indices, weights = sample
+                for index, weight in zip(indices, weights):
+                    slopes += field[index] * weight
+            shade = np.clip(np.rint((.46 + slopes)*32), 0, 32).astype(np.intp)
+            water = self.water_base + WAVE_PALETTE[shade]
+            self.trail.light_surface(water, self.water_coords, seconds)
+            color[self.water_pixels] = np.clip(water*self.water_haze + self.water_sky, 0, 255).astype(np.uint8)
+        color = self._render_scene(color, self.scene_depth, underwater=False)
         return Image.fromarray(color)
 
 
@@ -631,13 +651,15 @@ def run(frames, initial_height=0.8):
             start = time.monotonic()
             count = 0
             previous = start
+            last_pose = None
             try:
                 print(f"sticks {pad.axis_map} buttons {[BUTTONS.get(c, c) for c in pad.button_map]}",
                       flush=True)
                 while frames == 0 or count < frames:
                     now = time.monotonic()
-                    overlay_open = (app.menu.open or app.keyboard.active
-                                    or app.browser.active)
+                    dt = now - previous
+                    previous = now
+                    overlay_open = app.has_overlay()
                     for kind, name, _ in pad.events():
                         if kind != "press":
                             continue
@@ -649,8 +671,9 @@ def run(frames, initial_height=0.8):
                         if name == "f2":
                             app.pending_shot.append(True)
                             continue
-                        if name == "y":
+                        if name == "y" and not overlay_open:
                             app.ocean.third_person = not app.ocean.third_person
+                            app.moving_ocean.third_person = app.ocean.third_person
                             continue
                         if app.placing is not None:
                             if name == "a":
@@ -659,25 +682,48 @@ def run(frames, initial_height=0.8):
                                 app.placement_cancel()
                             continue
                         app.handle_action(name, now)
-                        overlay_open = (app.menu.open or app.keyboard.active
-                                        or app.browser.active)
+                        overlay_open = app.has_overlay()
+
+                    placing_moved = False
                     if app.placing is not None:
-                        app.placement_step(pad.camera_axes(), now - previous)
-                        previous = now
+                        before_p = (app.placing.transform.position, app.placing.transform.rotation)
+                        app.placement_step(pad.camera_axes(), dt)
+                        placing_moved = (app.placing.transform.position,
+                                         app.placing.transform.rotation) != before_p
                     elif overlay_open:
                         direction = pad.navigation(now)
                         if direction:
                             app.handle_action(direction, now)
                     else:
-                        app.ocean.camera.move(pad.camera_axes(), now - previous,
+                        app.ocean.camera.move(pad.camera_axes(), dt,
                                               pad.height(), app.ocean.third_person)
-                        previous = now
-                    image = app.frame(now - start)
-                    if app.pending_shot:
-                        app.pending_shot.clear()
-                        app.screenshot(image)
+
+                    camera = app.ocean.camera
+                    pose = (camera.x, camera.z, camera.yaw, camera.pitch,
+                            camera.height, camera.look_offset)
+                    if last_pose is not None:
+                        app.ocean.trail.advance(now - start, last_pose, pose, bottom_height)
+                    moved = (last_pose is not None and pose != last_pose) or placing_moved
+                    app.ocean.walking = last_pose is not None and pose[:2] != last_pose[:2]
+                    last_pose = pose
+
+                    needs_overlay = (app.has_overlay() or bool(app.menu.message)
+                                     or app.recorder.recording or app.recorder.playing)
+                    if not needs_overlay and not app.pending_shot:
+                        # Fast path: pack BGRA at internal resolution before upscaling.
+                        renderer = app.moving_ocean if moved else app.ocean
+                        renderer.third_person = app.ocean.third_person
+                        renderer.walking = app.ocean.walking
+                        renderer.highlight_selected = app.placing is not None
+                        renderer.show_light = False
+                        raw = renderer.framebuffer_bytes(now - start, (width, height))
+                    else:
+                        image = app.frame(now - start, moving=moved)
+                        if app.pending_shot:
+                            app.pending_shot.clear()
+                            app.screenshot()
+                        raw = image.convert("RGBA").tobytes("raw", "BGRA")
                     render_total += time.monotonic() - now
-                    raw = image.convert("RGBA").tobytes("raw", "BGRA")
                     started = time.monotonic()
                     x, y = geometry()[4:6]
                     offset = y * stride + x * 4
@@ -702,20 +748,103 @@ def run(frames, initial_height=0.8):
 def window(height=0.8):
     import tkinter as tk
     from PIL import ImageTk
+    from .app import App
 
     root = tk.Tk()
-    root.title("StellarFishery — Brick Pro handheld renderer")
+    root.title("StellarFishery — Handheld Platform (A/Enter=菜单, X/Esc=关闭, WASD+方向键)")
     root.resizable(False, False)
     label = tk.Label(root, borderwidth=0)
     label.pack()
-    root.bind("<Escape>", lambda event: root.destroy())
-    ocean = Ocean.for_display(1024, 768)
-    root.bind("x", lambda event: setattr(ocean, "third_person", not ocean.third_person))
-    ocean.camera.height = height
+
+    app = App(1024, 768, height, app_dir=Path.cwd() / "captures" / "handheld")
+    pressed = set()
     start = time.monotonic()
+    previous = [start]
+    last_pose = [None]
+    frame_count = [0]
+
+    def on_key_press(event):
+        key = event.keysym.lower()
+        now = time.monotonic()
+        if key == "q" and (event.state & 0x4):
+            root.destroy()
+            return
+        if key == "f1":
+            app.quick_record()
+            return
+        if key == "f2":
+            app.pending_shot.append(True)
+            return
+        overlay_open = app.has_overlay()
+        if key in ("tab", "v") or (key == "y" and not app.keyboard.active):
+            if overlay_open:
+                app.handle_action("y", now)
+            else:
+                app.ocean.third_person = not app.ocean.third_person
+                app.moving_ocean.third_person = app.ocean.third_person
+            return
+        if app.placing is not None:
+            if key in ("return", "space", "e"):
+                app.placement_confirm()
+                return
+            if key in ("escape", "backspace"):
+                app.placement_cancel()
+                return
+        if overlay_open:
+            nav = {"up": "up", "down": "down", "left": "left", "right": "right",
+                   "w": "up", "s": "down", "a": "left", "d": "right"}
+            if key in nav:
+                app.handle_action(nav[key], now)
+            elif key in ("return", "space", "e"):
+                app.handle_action("a", now)
+            elif key in ("escape", "backspace", "x"):
+                app.handle_action("x", now)
+            return
+        if key in ("return", "space", "m"):
+            app.handle_action("a", now)
+            return
+        pressed.add(key)
+
+    def on_key_release(event):
+        pressed.discard(event.keysym.lower())
+
+    root.bind("<KeyPress>", on_key_press)
+    root.bind("<KeyRelease>", on_key_release)
 
     def update():
-        label.image = ImageTk.PhotoImage(ocean.display_frame(time.monotonic() - start, (1024, 768)))
+        now = time.monotonic()
+        dt = min(now - previous[0], 0.1)
+        previous[0] = now
+        lx = (int("d" in pressed) - int("a" in pressed)) * 32760
+        ly = (int("s" in pressed) - int("w" in pressed)) * 32760
+        rx = (int("right" in pressed) - int("left" in pressed)) * 32760
+        ry = (int("down" in pressed) - int("up" in pressed)) * 32760
+        vert = int("r" in pressed or "prior" in pressed) - int("f" in pressed or "next" in pressed)
+        placing_moved = False
+        if app.placing is not None:
+            before_p = (app.placing.transform.position, app.placing.transform.rotation)
+            app.placement_step([lx, ly, rx, ry], dt)
+            placing_moved = (app.placing.transform.position,
+                             app.placing.transform.rotation) != before_p
+        elif not app.has_overlay():
+            app.ocean.camera.move([lx, ly, rx, ry], dt, vert, app.ocean.third_person)
+
+        cam = app.ocean.camera
+        pose = (cam.x, cam.z, cam.yaw, cam.pitch, cam.height, cam.look_offset)
+        if last_pose[0] is not None:
+            app.ocean.trail.advance(now - start, last_pose[0], pose, bottom_height)
+        moved = (last_pose[0] is not None and pose != last_pose[0]) or placing_moved
+        app.ocean.walking = last_pose[0] is not None and pose[:2] != last_pose[0][:2]
+        last_pose[0] = pose
+
+        image = app.frame(now - start, moving=moved)
+        if app.pending_shot:
+            app.pending_shot.clear()
+            app.screenshot()
+        frame_count[0] += 1
+        if frame_count[0] % 10 == 0:
+            app.fps = frame_count[0] / max(1e-6, time.monotonic() - start)
+        label.image = ImageTk.PhotoImage(image)
         label.configure(image=label.image)
         root.after(16, update)
 

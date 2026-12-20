@@ -8,6 +8,7 @@ the menu.
 from dataclasses import dataclass, field
 
 ROWS = 4
+MESSAGE_DURATION = 3.5
 
 
 @dataclass
@@ -123,11 +124,18 @@ class Menu:
             self.adjusting = False
         return True
 
-    def note(self, message, now):
+    def note(self, message, now=0.0):
         self.message = message
         self.message_time = now
 
+    def tick(self, now):
+        """Expire transient toast messages while keeping pinned (time == 0) notices."""
+        if self.message and self.message_time > 0.0 and now - self.message_time > MESSAGE_DURATION:
+            self.message = ""
+            self.message_time = 0.0
+
     def footer(self):
         if self.adjusting:
-            return "Up/Down 调整   Left/Right 步长 x%.3g   A/X 返回" % self.step_scale
-        return "Up/Down 选择   Left/Right 翻页   A 确认   X 关闭"
+            edit_hint = "   A 数字输入" if (self.current_item and self.current_item.edit) else "   A 确认"
+            return f"↑↓ 调整   ←→ 步长 x{self.step_scale:.3g}{edit_hint}   X 返回"
+        return "↑↓ 选择   ←→ 翻页   A 确认   Y 改名   X 关闭"

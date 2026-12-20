@@ -17,7 +17,7 @@ NUMBER_ROWS = [
     "789",
     "456",
     "123",
-    "0.",
+    "0.-",
     "BS OK",
 ]
 
@@ -59,6 +59,7 @@ class Keyboard:
             column = max(0, column - 1)
         elif direction == "right":
             column = min(len(self.rows[row]) - 1, column + 1)
+        column = min(column, len(self.rows[row]) - 1)
         self.pointer = [row, column]
 
     def char(self):
@@ -72,9 +73,7 @@ class Keyboard:
             self.text = self.text[:-1]
         elif key == "OK":
             if self.mode == "number":
-                try:
-                    float(self.text)
-                except ValueError:
+                if not _is_number(self.text):
                     return False          # refuse non-numeric text
             if self.on_done:
                 self.on_done(self.text)
@@ -84,6 +83,12 @@ class Keyboard:
             self.text += " "
         else:
             if self.mode == "number":
+                if key == "-":
+                    if self.text.startswith("-"):
+                        self.text = self.text[1:]
+                    else:
+                        self.text = "-" + self.text
+                    return False
                 if len(key) != 1 or not (key.isdigit() or key == "."):
                     return False
                 if key == "." and "." in self.text:
@@ -94,7 +99,7 @@ class Keyboard:
 
 @dataclass
 class Browser:
-    """Minimal directory picker: up/down, A enters a folder or picks a file, X up."""
+    """Minimal directory picker: up/down, A enters a folder or picks a file, X closes."""
     root: Path
     path: Path = None
     entries: list = field(default_factory=list)
@@ -103,28 +108,35 @@ class Browser:
     on_pick: callable = None
     error: str = ""
     pick_dirs: bool = False
+    suffixes: tuple = ()
+    message: str = ""
 
-    def open(self, path, on_pick=None, pick_dirs=False):
+    def open(self, path, on_pick=None, pick_dirs=False, suffixes=()):
         self.root = Path(path)
         self.on_pick = on_pick
         self.pick_dirs = pick_dirs
+        self.suffixes = tuple(s.lower() for s in suffixes)
         self.active = True
+        self.index = 0
+        self.message = ""
         self.refresh(self.root)
-        self.path = self.root
 
     def refresh(self, path=None):
         if path is not None:
             self.path = Path(path)
         self.error = ""
         try:
-            entries = sorted(self.path.iterdir(), key=lambda p: (p.is_file(), p.name.lower()))
+            raw = list(self.path.iterdir())
+            if self.pick_dirs:
+                raw = [p for p in raw if p.is_dir()]
+            elif self.suffixes:
+                raw = [p for p in raw if p.is_dir() or p.suffix.lower() in self.suffixes]
+            entries = sorted(raw, key=lambda p: (p.is_file(), p.name.lower()))
         except OSError as error:
             entries = []
             self.error = str(error)
         self.entries = entries[:200]
         self.index = min(self.index, max(0, len(self.entries) - 1))
-
-    message: str = ""
 
     def move(self, delta):
         if self.entries:
@@ -137,6 +149,11 @@ class Browser:
     def confirm(self):
         entry = self.current()
         if entry is None:
+            if self.pick_dirs and self.on_pick:
+                self.on_pick(self.path)
+                self.active = False
+                return True
+            self.message = "目录为空"
             return False
         if entry.is_dir():
             if self.pick_dirs:
@@ -144,6 +161,7 @@ class Browser:
                     self.on_pick(entry)
                 self.active = False
                 return True
+            self.index = 0
             self.refresh(entry)
             return False
         if self.on_pick:
@@ -152,34 +170,33 @@ class Browser:
         return True
 
     def up(self):
-        if self.path.parent != self.path:
+        if self.path and self.path.parent != self.path:
+            self.index = 0
             self.refresh(self.path.parent)
             self.message = ""
 
     def descend(self):
-        """A moves one level down when the highlighted entry is a folder."""
+        """Right moves one level down when the highlighted entry is a folder."""
         entry = self.current()
-        if entry is None:
+        if entry is None or not entry.is_dir():
             self.message = "没有下一级了"
             return False
-        if not entry.is_dir():
-            self.message = "没有下一级了"
-            return False
+        self.index = 0
         self.refresh(entry)
         return True
 
 
 def _is_number(text):
     try:
-        float(text)
-        return True
+        val = float(text)
+        return val == val and abs(val) != float("inf")
     except ValueError:
         return False
 
 
 @dataclass
 class Choice:
-    """A short list of named options, e.g. material colours."""
+    """A short list of named options, e.g. material colours or prism sides."""
     title: str = ""
     options: list = field(default_factory=list)
     index: int = 0

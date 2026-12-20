@@ -7,19 +7,58 @@ the handheld UI.
 """
 import math
 import os
+import re
+import time
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
 from . import objio, overlay
-from .handheld import Ocean
+from .handheld import Ocean, bottom_height
 from .keyboard import Browser, Choice, Keyboard
 from .menu import Item, Menu, Page
 from .scene import Scene
 
 APP_DIR = Path(os.environ.get("STELLAR_APP_DIR", "/mnt/UDISK/Apps/StellarFishery"))
 OBJECT_DIR = APP_DIR / "shots"
+
+CENTER_PITCH_OFFSET = math.atan(0.24 * 0.82)   # puts target at screen y = 0.50 * H
+
+COLOUR_PRESETS = [
+    ("象牙白", (0.80, 0.78, 0.72)),
+    ("珊瑚红", (0.85, 0.32, 0.26)),
+    ("海蓝", (0.28, 0.55, 0.82)),
+    ("翠绿", (0.32, 0.72, 0.45)),
+    ("琥珀金", (0.88, 0.72, 0.24)),
+    ("紫罗兰", (0.62, 0.44, 0.78)),
+    ("银灰", (0.76, 0.79, 0.82)),
+    ("炭黑", (0.20, 0.22, 0.25)),
+]
+
+LIGHT_COLOUR_PRESETS = [
+    ("暖白光", (1.0, 0.92, 0.80)),
+    ("夕阳橙", (1.0, 0.68, 0.42)),
+    ("月光蓝", (0.65, 0.82, 1.0)),
+    ("纯白光", (1.0, 1.0, 1.0)),
+    ("翡翠绿", (0.55, 0.95, 0.75)),
+]
+
+SUN_PRESETS = [
+    ("上午", (0.38, 0.82, -0.42)),
+    ("夕阳", (0.90, 0.35, -0.25)),
+    ("逆光", (-0.50, 0.55, 0.65)),
+    ("正午", (0.10, 0.95, -0.20)),
+]
+
+SIDES_OPTIONS = [
+    ("三棱 (3)", 3),
+    ("四棱 (4)", 4),
+    ("五棱 (5)", 5),
+    ("六棱 (6)", 6),
+    ("八棱 (8)", 8),
+    ("十二棱 (12)", 12),
+]
 
 
 class Recorder:
@@ -28,26 +67,31 @@ class Recorder:
     def __init__(self, limit=240):
         self.limit = limit
         self.frames = []
+        self.timestamps = []
         self.recording = False
         self.playing = False
         self.position = 0
 
     def start(self):
         self.frames = []
+        self.timestamps = []
         self.recording = True
         self.playing = False
 
     def stop(self):
         self.recording = False
 
-    def capture(self, image):
+    def capture(self, image, timestamp=None):
         if self.recording and len(self.frames) < self.limit:
             self.frames.append(image.copy())
+            self.timestamps.append(time.monotonic() if timestamp is None else float(timestamp))
 
     def play(self):
         if self.frames:
             self.playing = True
             self.position = 0
+            return True
+        return False
 
     def next_frame(self, fallback):
         if not (self.playing and self.frames):
@@ -56,14 +100,34 @@ class Recorder:
         self.position += 1
         return frame
 
+    def frame_duration_ms(self):
+        if len(self.timestamps) >= 2:
+            span = self.timestamps[-1] - self.timestamps[0]
+            if span > 1e-3:
+                avg_ms = int(round(span / (len(self.timestamps) - 1) * 1000))
+                return max(33, min(500, avg_ms))
+        return 100
+
     def save(self, path):
         if not self.frames:
             raise ValueError("nothing recorded")
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        duration = self.frame_duration_ms()
         self.frames[0].save(path, save_all=True, append_images=self.frames[1:],
-                            duration=33, loop=0, lossless=True)
+                            duration=duration, loop=0, lossless=True)
         return path
+
+
+def _next_shot_index(directory):
+    """Resume shot numbering past any existing shot-NNN.png files."""
+    highest = -1
+    if directory.is_dir():
+        for entry in directory.iterdir():
+            match = re.fullmatch(r"shot-(\d+)\.png", entry.name)
+            if match:
+                highest = max(highest, int(match.group(1)))
+    return highest + 1
 
 
 class App:
@@ -72,32 +136,66 @@ class App:
         self.app_dir = Path(app_dir) if app_dir else APP_DIR
         self.ocean = Ocean.for_display(width, height)
         self.ocean.camera.height = initial_height
+        # Lower-resolution moving renderer shares camera, trail and scene.
+        self.moving_ocean = Ocean(128, round(128 * height / width))
+        self.moving_ocean.camera = self.ocean.camera
+        self.moving_ocean.trail = self.ocean.trail
         # Start empty: the six sample primitives are one menu action away.
         self.scene = Scene()
         self.ocean.scene = self.scene
+        self.moving_ocean.scene = self.scene
         self.recorder = Recorder()
         self.keyboard = Keyboard()
         self.keypad = Keyboard()
         self.choice = Choice()
-        self.browser = Browser(APP_DIR)
+        self.browser = Browser(self.app_dir)
         self.export_dir = Path(self.app_dir)
         self.menu = build_menu(self)
         self.fps = 0.0
-        self.shot_index = 0
+        self.shot_index = _next_shot_index(self.app_dir)
         self.obj_index = 0
         self.placing = None
+        self.clean_frame = None
         self.last_message = ""
+        self._now = 0.0
 
-    # -- helpers used by the menu pages ----------------------------------
+    def has_overlay(self):
+        return (self.menu.open or self.keyboard.active or self.keypad.active
+                or self.choice.active or self.browser.active)
+
+    def note(self, message, pinned=False):
+        self.menu.note(message, 0.0 if pinned else (self._now or time.monotonic()))
+
+    # -- selection helpers -----------------------------------------------
     def selected(self):
         return self.scene.current()
 
+    def selected_label(self):
+        obj = self.selected()
+        if obj is None:
+            return "无"
+        return f"{obj.name} ({self.scene.selected + 1}/{len(self.scene.objects)})"
+
+    def select_next(self, delta=1):
+        obj = self.scene.select_next(delta)
+        if obj is None:
+            self.note("场景为空，请先建模")
+        else:
+            self.note(f"已选中 {self.selected_label()}")
+
+    def delete_selected(self):
+        obj = self.scene.remove_current()
+        if obj is None:
+            self.note("场景为空")
+        else:
+            self.note(f"已删除 {obj.name}")
+
+    # -- material & lighting helpers -------------------------------------
     def palette_next(self):
         obj = self.selected()
         if obj is None:
             return
-        palette = [(0.80, 0.78, 0.72), (0.85, 0.32, 0.26), (0.28, 0.55, 0.82),
-                   (0.32, 0.72, 0.45), (0.86, 0.72, 0.28), (0.62, 0.44, 0.78)]
+        palette = [c for _, c in COLOUR_PRESETS]
         current = tuple(round(v, 2) for v in obj.material.color)
         index = palette.index(current) if current in palette else -1
         obj.material.color = palette[(index + 1) % len(palette)]
@@ -105,42 +203,82 @@ class App:
     def texture_next(self):
         obj = self.selected()
         if obj is None:
+            self.note("场景为空，请先建模")
             return
         styles = ["plain", "checker", "stripes", "grain"]
-        obj.material.texture = styles[(styles.index(obj.material.texture) + 1) % len(styles)]
+        cur = obj.material.texture
+        obj.material.texture = styles[(styles.index(cur) + 1) % len(styles)] if cur in styles else "plain"
+
+    def edit_light_colour(self):
+        def apply(value):
+            self.scene.light.color = value
+        self.choice.open("光源颜色", LIGHT_COLOUR_PRESETS, apply)
 
     def light_color_next(self):
-        colors = [(1.0, 0.92, 0.80), (1.0, 0.70, 0.45), (0.65, 0.80, 1.0), (1.0, 1.0, 1.0)]
+        colors = [c for _, c in LIGHT_COLOUR_PRESETS]
         light = self.scene.light
-        index = colors.index(tuple(round(v, 2) for v in light.color)) if \
-            tuple(round(v, 2) for v in light.color) in colors else -1
+        current = tuple(round(v, 2) for v in light.color)
+        index = colors.index(current) if current in colors else -1
         light.color = colors[(index + 1) % len(colors)]
 
+    def sun_label(self):
+        current = tuple(round(v, 2) for v in self.scene.light.sun_direction)
+        for name, direction in SUN_PRESETS:
+            if tuple(round(v, 2) for v in direction) == current:
+                return name
+        d = self.scene.light.sun_direction
+        return f"{d[0]:.1f},{d[1]:.1f},{d[2]:.1f}"
+
     def sun_next(self):
-        directions = [(0.35, 0.85, 0.40), (0.9, 0.35, 0.2), (-0.7, 0.5, 0.5), (0.1, 0.2, 0.95)]
+        directions = [d for _, d in SUN_PRESETS]
         light = self.scene.light
-        index = directions.index(tuple(round(v, 2) for v in light.sun_direction)) if \
-            tuple(round(v, 2) for v in light.sun_direction) in directions else -1
+        current = tuple(round(v, 2) for v in light.sun_direction)
+        index = directions.index(current) if current in directions else -1
         light.sun_direction = directions[(index + 1) % len(directions)]
 
-    PRIMITIVE_LABELS = {"立方体": "cube", "球体": "sphere", "圆柱": "cylinder",
-                        "圆锥": "cone", "棱柱": "prism", "棱台": "frustum"}
+    def toggle_shadows(self):
+        self.scene.light.shadows = not self.scene.light.shadows
+        self.note("实时阴影: 开" if self.scene.light.shadows else "实时阴影: 关")
 
-    def add_primitive(self, name):
-        name = self.PRIMITIVE_LABELS.get(name, name)
+    # -- modelling & placement -------------------------------------------
+    PRIMITIVE_LABELS = {
+        "立方体": "cube",
+        "球体": "sphere",
+        "圆柱": "cylinder",
+        "圆锥": "cone",
+        "棱柱": "prism",
+        "多面棱柱": "prism",
+        "棱台": "frustum",
+        "多面棱台": "frustum",
+    }
+
+    def add_primitive(self, name, **kwargs):
+        prim = self.PRIMITIVE_LABELS.get(name, name)
         camera = self.ocean.camera
-        forward = np.array([math.sin(camera.yaw), 0, math.cos(camera.yaw)], np.float32)
-        spot = np.array([camera.x, 0, camera.z], np.float32) + forward * 3.5
-        obj = self.scene.add(name, (float(spot[0]), 0.45, float(spot[2])), 1.0)
+        fx, fz = math.sin(camera.yaw), math.cos(camera.yaw)
+        sx = float(camera.x + fx * 3.5)
+        sz = float(camera.z + fz * 3.5)
+        ground = float(bottom_height(sx, sz))
+        if camera.height < 0:
+            sy = max(ground + 0.5, camera.height - 0.3)
+        else:
+            sy = max(0.5, ground + 0.5)
+        obj = self.scene.add(prim, (sx, sy, sz), 1.0, **kwargs)
         self.placing = obj
-        # Place in first person: in third person the avatar hides the object.
+        # Place in first person: in third person the avatar can hide the object.
         self._placing_third = self.ocean.third_person
         self.ocean.third_person = False
+        self.moving_ocean.third_person = False
         self.menu.open = False
-        self.menu.note("左摇杆：左右/上下   右摇杆：旋转/前后   A 确认   X 取消", 0)
+        self.note("左摇杆：左右/上下   右摇杆：旋转/前后   A 确认   X 取消", pinned=True)
+
+    def choose_polygon_primitive(self, prim_key, title):
+        def pick(sides):
+            self.add_primitive(prim_key, sides=sides)
+        self.choice.open(title, SIDES_OPTIONS, pick)
 
     def placement_step(self, axes, seconds):
-        """Move and turn the object being placed; sticks drive it directly."""
+        """Move and turn the object being placed in camera-relative directions."""
         obj = self.placing
         if obj is None:
             return
@@ -148,28 +286,40 @@ class App:
         values = np.clip(np.asarray(axes, dtype=float) / 32767.0, -1, 1)
         values = np.sign(values) * np.maximum(np.abs(values) - 0.12, 0) / 0.88
         left_x, left_y, right_x, right_y = values
+        yaw = self.ocean.camera.yaw
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        move_r = left_x * 4.0 * seconds
+        move_f = -right_y * 4.0 * seconds
+        move_y = -left_y * 3.0 * seconds
         x, y, z = obj.transform.position
-        obj.transform.position = (float(np.clip(x + left_x * 4.0 * seconds, -60, 60)),
-                                  float(np.clip(y - left_y * 3.0 * seconds, 0.0, 8.0)),
-                                  float(np.clip(z + right_y * 4.0 * seconds, -60, 60)))
+        nx = float(np.clip(x + move_r * cy + move_f * sy, -80.0, 80.0))
+        nz = float(np.clip(z - move_r * sy + move_f * cy, -80.0, 80.0))
+        ny = float(np.clip(y + move_y, -15.0, 12.0))
+        obj.transform.position = (nx, ny, nz)
         rotation = list(obj.transform.rotation)
         rotation[1] = (rotation[1] + right_x * 90.0 * seconds) % 360
         obj.transform.rotation = tuple(rotation)
 
     def placement_confirm(self):
         if self.placing is not None:
-            self.menu.note(f"放置 {self.placing.name}", 0)
-        self.ocean.third_person = getattr(self, "_placing_third", False)
+            self.note(f"已放置 {self.placing.name}")
+        third = getattr(self, "_placing_third", False)
+        self.ocean.third_person = third
+        self.moving_ocean.third_person = third
         self.placing = None
 
     def placement_cancel(self):
         if self.placing is not None:
-            self.scene.objects.remove(self.placing)
+            if self.placing in self.scene.objects:
+                self.scene.objects.remove(self.placing)
             self.scene.selected = max(0, len(self.scene.objects) - 1)
-            self.menu.note("取消放置", 0)
-        self.ocean.third_person = getattr(self, "_placing_third", False)
+            self.note("已取消放置")
+        third = getattr(self, "_placing_third", False)
+        self.ocean.third_person = third
+        self.moving_ocean.third_person = third
         self.placing = None
 
+    # -- transforms ------------------------------------------------------
     def move_selected(self, axis, delta):
         obj = self.selected()
         if obj is None:
@@ -178,90 +328,141 @@ class App:
         position[axis] += delta
         obj.transform.position = tuple(position)
 
-    def rotate_selected(self, delta):
+    def set_position_axis(self, axis, value):
+        obj = self.selected()
+        if obj is None:
+            return
+        position = list(obj.transform.position)
+        position[axis] = float(np.clip(value, -200.0, 200.0))
+        obj.transform.position = tuple(position)
+
+    def rotate_selected(self, delta, axis=1):
         obj = self.selected()
         if obj is None:
             return
         rotation = list(obj.transform.rotation)
-        rotation[1] = (rotation[1] + delta) % 360
+        rotation[axis] = (rotation[axis] + delta) % 360
+        obj.transform.rotation = tuple(rotation)
+
+    def set_rotation_axis(self, axis, value):
+        obj = self.selected()
+        if obj is None:
+            return
+        rotation = list(obj.transform.rotation)
+        rotation[axis] = float(value) % 360
         obj.transform.rotation = tuple(rotation)
 
     def scale_selected(self, delta):
         obj = self.selected()
         if obj is None:
             return
-        scale = float(np.clip(obj.transform.scale[0] + delta, 0.2, 4.0))
+        scale = float(np.clip(obj.transform.scale[0] + delta, 0.2, 5.0))
         obj.transform.scale = (scale, scale, scale)
+
+    def set_scale_uniform(self, value):
+        obj = self.selected()
+        if obj is None:
+            return
+        s = float(np.clip(value, 0.2, 5.0))
+        obj.transform.scale = (s, s, s)
+
+    def scale_axis(self, axis, delta):
+        obj = self.selected()
+        if obj is None:
+            return
+        scales = list(obj.transform.scale)
+        scales[axis] = float(np.clip(scales[axis] + delta, 0.2, 5.0))
+        obj.transform.scale = tuple(scales)
+
+    def set_scale_axis(self, axis, value):
+        obj = self.selected()
+        if obj is None:
+            return
+        scales = list(obj.transform.scale)
+        scales[axis] = float(np.clip(value, 0.2, 5.0))
+        obj.transform.scale = tuple(scales)
 
     def reset_transform(self):
         obj = self.selected()
         if obj is None:
+            self.note("场景为空")
             return
         obj.transform = type(obj.transform)()
-        self.menu.note("已重置变换", 0)
+        self.note("已重置变换")
 
     # -- overlays --------------------------------------------------------
     def rename_selected(self):
         obj = self.selected()
         if obj is None:
+            self.note("场景为空，无可重命名对象")
             return
         def done(text):
             if text.strip():
                 obj.name = text.strip()
+                self.note(f"已改名为 {obj.name}")
         self.keyboard.open(obj.name, "对象名字", done)
 
     def edit_colour(self):
         obj = self.selected()
         if obj is None:
+            self.note("场景为空，请先建模")
             return
-        colours = [(0.80, 0.78, 0.72), (0.85, 0.32, 0.26), (0.28, 0.55, 0.82),
-                   (0.32, 0.72, 0.45), (0.86, 0.72, 0.28), (0.62, 0.44, 0.78),
-                   (0.20, 0.22, 0.25)]
-        options = [("%02x%02x%02x" % tuple(int(v * 255) for v in c), c) for c in colours]
         def apply(value):
             obj.material.color = value
-        self.choice.open("材质颜色", options, apply)
+        self.choice.open("材质颜色", COLOUR_PRESETS, apply)
 
     def edit_number(self, title, getter, setter, digits=3):
-        self.keypad.open(f"{getter():.{digits}f}", title,
+        try:
+            current = getter()
+        except Exception:
+            self.note("当前无可编辑对象")
+            return
+        if current is None:
+            self.note("当前无可编辑对象")
+            return
+        self.keypad.open(f"{current:.{digits}f}", title,
                          lambda text: setter(float(text)), mode="number")
 
+    def edit_selected_number(self, title, getter, setter, digits=2):
+        obj = self.selected()
+        if obj is None:
+            self.note("场景为空，请先建模")
+            return
+        self.edit_number(title, lambda: getter(obj), lambda v: setter(obj, v), digits=digits)
+
     def browse_import(self):
-        self.browser.open(self.export_dir, self._import_from_path, pick_dirs=False)
+        self.browser.open(self.export_dir, self._import_from_path,
+                          pick_dirs=False, suffixes=(".obj",))
 
     def _import_from_path(self, path):
         try:
-            count = objio.load_into(self.scene, str(path))
-            self.menu.note(f"导入 {path.name}: {count} 个对象", 0)
+            count = objio.load_into(self.scene, str(path),
+                                    camera=self.ocean.camera,
+                                    ground_fn=bottom_height)
+            self.note(f"导入 {path.name}: {count} 个对象")
         except Exception as error:      # noqa: BLE001
-            self.menu.note(f"导入失败 {error}", 0)
+            self.note(f"导入失败 {error}")
 
     def choose_directory(self):
         self.browser.open(self.export_dir, self._set_directory, pick_dirs=True)
 
     def _set_directory(self, path):
         self.export_dir = Path(path)
-        self.menu.note(f"目录 {path.name}", 0)
+        self.note(f"目录 {path.name or path}")
 
-    def handle_action(self, action, now):
-        """Route one logical input: overlay, then browser, then menu."""
-        for overlay in (self.keypad, self.choice, self.keyboard):
-            if overlay.active:
+    def handle_action(self, action, now=0.0):
+        """Route one logical input: keypad/choice/keyboard, then browser, then menu."""
+        if now:
+            self._now = now
+        for widget in (self.keypad, self.choice, self.keyboard):
+            if widget.active:
                 if action in ("x", "b"):
-                    overlay.close(commit=True) if hasattr(overlay, "text") else overlay.close()
+                    widget.close(commit=True) if hasattr(widget, "text") else widget.close()
                 elif action == "a":
-                    overlay.confirm()
+                    widget.confirm()
                 elif action in ("up", "down", "left", "right"):
-                    overlay.move(action)
+                    widget.move(action)
                 return True
-        if self.keyboard.active:
-            if action in ("x", "b"):
-                self.keyboard.close()
-            elif action == "a":
-                self.keyboard.confirm()
-            elif action in ("up", "down", "left", "right"):
-                self.keyboard.move(action)
-            return True
         if self.browser.active:
             if action in ("x", "b"):
                 self.browser.active = False
@@ -290,87 +491,190 @@ class App:
     def import_obj(self):
         files = self.obj_files()
         if not files:
-            self.menu.note("目录里没有 .obj 文件", 0)
+            self.note("目录里没有 .obj 文件")
             return
         path = files[self.obj_index % len(files)]
         try:
-            count = objio.load_into(self.scene, str(path))
-            self.menu.note(f"导入 {path.name}: {count} 个对象", 0)
+            count = objio.load_into(self.scene, str(path),
+                                    camera=self.ocean.camera,
+                                    ground_fn=bottom_height)
+            self.note(f"导入 {path.name}: {count} 个对象")
         except Exception as error:      # noqa: BLE001 - surfaced in the HUD
-            self.menu.note(f"导入失败 {error}", 0)
+            self.note(f"导入失败 {error}")
 
-    def export_obj(self):
-        path = Path(self.export_dir) / "scene.obj"
+    def export_obj(self, filename="scene.obj"):
+        if not self.scene.objects:
+            self.note("场景为空，无可导出对象")
+            return
+        if not filename.lower().endswith(".obj"):
+            filename = filename + ".obj"
+        path = Path(self.export_dir) / filename
         try:
             objio.export_scene(self.scene, str(path))
-            self.menu.note(f"导出 {path.name}", 0)
+            self.note(f"已导出 {path.name}")
         except Exception as error:      # noqa: BLE001
-            self.menu.note(f"导出失败 {error}", 0)
+            self.note(f"导出失败 {error}")
+
+    def export_obj_named(self):
+        if not self.scene.objects:
+            self.note("场景为空，无可导出对象")
+            return
+        self.keyboard.open("scene", "导出文件名 (.obj)",
+                           lambda name: self.export_obj(name.strip() or "scene.obj"))
 
     # -- roaming ---------------------------------------------------------
+    def _pivot(self):
+        obj = self.selected()
+        if obj is not None:
+            positions, _ = obj.world_positions()
+            return positions.mean(axis=0)
+        if self.scene.objects:
+            low, high = self.scene.bounds()
+            return (low + high) * 0.5
+        cam = self.ocean.camera
+        return np.array([cam.x + math.sin(cam.yaw) * 4.0,
+                         max(0.5, cam.height - 0.3),
+                         cam.z + math.cos(cam.yaw) * 4.0], np.float32)
+
+    def _aim_at(self, target):
+        cam = self.ocean.camera
+        dx = float(target[0]) - cam.x
+        dy = float(target[1]) - cam.height
+        dz = float(target[2]) - cam.z
+        horiz = max(1e-4, math.hypot(dx, dz))
+        cam.yaw = math.atan2(dx, dz)
+        elev = math.atan2(dy, horiz)
+        cam.pitch = float(np.clip(elev + CENTER_PITCH_OFFSET, -1.2, 1.2))
+
     def dolly(self, metres):
         camera = self.ocean.camera
         camera.x += math.sin(camera.yaw) * metres
         camera.z += math.cos(camera.yaw) * metres
+        camera.constrain()
 
-    def zoom_to_fit(self):
-        obj = self.selected()
-        if obj is None:
+    def orbit(self, degrees):
+        """Orbit camera around the selected object (or scene center) while aiming at it."""
+        pivot = self._pivot()
+        cam = self.ocean.camera
+        vx = cam.x - float(pivot[0])
+        vz = cam.z - float(pivot[2])
+        radius = math.hypot(vx, vz)
+        if radius < 1.5:
+            vx = -math.sin(cam.yaw) * 3.5
+            vz = -math.cos(cam.yaw) * 3.5
+        rad = math.radians(degrees)
+        c, s = math.cos(rad), math.sin(rad)
+        nvx = vx * c + vz * s
+        nvz = -vx * s + vz * c
+        cam.x = float(pivot[0]) + nvx
+        cam.z = float(pivot[2]) + nvz
+        cam.constrain()
+        self._aim_at(pivot)
+
+    def zoom_to_fit(self, fit_all=False):
+        if not self.scene.objects:
+            self.note("场景为空")
             return
-        low, high = self.scene.bounds()
-        center = (low + high) / 2 if len(self.scene.objects) > 1 else None
-        positions, _ = obj.world_positions()
-        center = positions.mean(axis=0) if center is None else center
-        size = float(np.max(high - low)) if len(self.scene.objects) > 1 else 2.0
-        camera = self.ocean.camera
-        distance = max(3.0, size * 1.6)
-        camera.x = float(center[0])
-        camera.z = float(center[2] - distance)
-        camera.height = float(center[1] + size * 0.4)
-        camera.yaw = 0.0
-        camera.pitch = -0.25
-        self.menu.note("适配选中对象", 0)
+        obj = self.selected()
+        if fit_all or obj is None:
+            low, high = self.scene.bounds()
+            label = "适配全场景"
+        else:
+            positions, _ = obj.world_positions()
+            low, high = positions.min(axis=0), positions.max(axis=0)
+            label = f"适配 {obj.name}"
+        center = (low + high) * 0.5
+        size = max(0.8, float(np.max(high - low)))
+        cam = self.ocean.camera
+        distance = max(3.2, size * 2.0)
+        # Keep approach azimuth from current camera if meaningful, else view from -Z.
+        vx, vz = cam.x - float(center[0]), cam.z - float(center[2])
+        horiz = math.hypot(vx, vz)
+        if horiz > 0.2:
+            ax, az = vx / horiz, vz / horiz
+        else:
+            ax, az = 0.0, -1.0
+        cam.x = float(center[0]) + ax * distance
+        cam.z = float(center[2]) + az * distance
+        desired_h = max(0.8, float(center[1]) + size * 0.65)
+        cam.max_height = max(0.8, desired_h)
+        cam.height = desired_h
+        cam.constrain()
+        self._aim_at(center)
+        self.note(label)
+
+    def reset_view(self):
+        cam = self.ocean.camera
+        cam.x, cam.z = 0.0, -12.0
+        cam.yaw, cam.pitch, cam.look_offset = 0.0, 0.0, 0.0
+        cam.max_height = 0.8
+        cam.height = 0.8
+        cam.constrain()
+        self.note("已重置视角")
 
     # -- recording -------------------------------------------------------
     def quick_record(self):
         if self.recorder.recording:
             self.recorder.stop()
+            self.note(f"停止录制 {len(self.recorder.frames)} 帧")
         else:
             self.recorder.start()
+            self.note("开始录制")
 
-    def screenshot(self, image):
+    def screenshot(self, image=None):
+        target = image if image is not None else self.clean_frame
+        if target is None:
+            return None
         self.app_dir.mkdir(parents=True, exist_ok=True)
         path = self.app_dir / f"shot-{self.shot_index:03d}.png"
         self.shot_index += 1
-        image.save(path)
-        self.menu.note(f"截图 {path.name}", 0)
+        target.save(path)
+        self.note(f"已截图 {path.name}")
         return path
 
     def save_animation(self):
         path = self.app_dir / "record.webp"
         try:
             self.recorder.save(path)
-            self.menu.note(f"保存 {path.name} ({len(self.recorder.frames)} 帧)", 0)
+            self.note(f"保存 {path.name} ({len(self.recorder.frames)} 帧)")
         except ValueError:
-            self.menu.note("还没有录制", 0)
+            self.note("还没有录制")
 
     # -- frame -----------------------------------------------------------
     def hud_text(self):
         obj = self.selected()
-        name = obj.name if obj else "-"
+        name = f"{obj.name}({self.scene.selected + 1}/{len(self.scene.objects)})" if obj else "空场景"
         light = self.scene.light
-        mode = "菜单" if self.menu.open else "漫游"
+        if self.placing is not None:
+            mode = "放置"
+        elif self.recorder.playing:
+            mode = "回放"
+        elif self.menu.open:
+            mode = "菜单"
+        else:
+            mode = "漫游"
         record = " REC" if self.recorder.recording else ""
-        return f"{mode}{record}  {name}  {light.intensity:.2f}  {self.fps:.0f} fps"
+        return f"{mode}{record}  {name}  光:{light.intensity:.1f}  {self.fps:.0f}fps"
 
-    def frame(self, seconds):
+    def frame(self, seconds, moving=False):
         """Compose one display frame: water + objects + overlay."""
-        internal = self.ocean.frame(seconds)
-        self.recorder.capture(internal)
-        if self.recorder.playing:
-            internal = self.recorder.next_frame(internal)
+        self._now = time.monotonic()
+        self.menu.tick(self._now)
+
+        if self.recorder.playing and self.recorder.frames:
+            internal = self.recorder.next_frame(None)
+        else:
+            renderer = self.moving_ocean if moving else self.ocean
+            renderer.third_person = self.ocean.third_person
+            renderer.walking = self.ocean.walking
+            renderer.highlight_selected = self.menu.open or self.placing is not None
+            renderer.show_light = self.menu.open and self.menu.current_page.title == "光照"
+            internal = renderer.frame(seconds)
+            self.recorder.capture(internal, self._now)
+
         image = internal.resize(self.display_size, Image.Resampling.NEAREST)
-        if self.menu.open or self.menu.message:
+        self.clean_frame = image.copy()
+        if self.has_overlay() or self.menu.message or self.recorder.recording or self.recorder.playing:
             image = overlay.apply(image, overlay.draw(self.menu, *self.display_size,
                                                       self.hud_text()))
         if self.keyboard.active:
@@ -392,61 +696,117 @@ def build_menu(app: App):
         return Item(label=label, kind=kind, run=run, text=text, step=step, edit=edit)
 
     def show_obj():
-        obj = app.selected()
-        return obj.name if obj else "-"
-
-    def value(fn):
-        return lambda: fn(app)
+        return app.selected_label()
 
     modelling = Page("建模", [
-        item(name, run=lambda n=name: app.add_primitive(n))
-        for name in ("立方体", "球体", "圆柱", "圆锥", "棱柱", "棱台")
+        item("立方体", run=lambda: app.add_primitive("cube")),
+        item("球体", run=lambda: app.add_primitive("sphere")),
+        item("圆柱", run=lambda: app.add_primitive("cylinder")),
+        item("圆锥", run=lambda: app.add_primitive("cone")),
+        item("多面棱柱", run=lambda: app.choose_polygon_primitive("prism", "选择棱柱边数")),
+        item("多面棱台", run=lambda: app.choose_polygon_primitive("frustum", "选择棱台边数")),
+        item("切换对象", run=app.select_next, text=show_obj),
+        item("重命名对象", run=app.rename_selected, text=lambda: app.selected().name if app.selected() else "-"),
+        item("删除对象", run=app.delete_selected, text=lambda: str(len(app.scene.objects))),
     ])
 
     storage = Page("存储", [
         item("浏览导入 OBJ", run=app.browse_import,
-             text=lambda: str(app.export_dir.name)),
+             text=lambda: str(app.export_dir.name or app.export_dir)),
         item("选择目录", run=app.choose_directory,
-             text=lambda: str(app.export_dir.name)),
+             text=lambda: str(app.export_dir.name or app.export_dir)),
         item("导出 OBJ", run=app.export_obj, text=lambda: "scene.obj"),
-        item("清空场景", run=app.scene.clear),
-        item("恢复示例", run=app.scene.default_scene),
+        item("另存为 OBJ", run=app.export_obj_named, text=lambda: "自定义名"),
+        item("恢复示例", run=lambda: (app.scene.default_scene(bottom_height), app.note("已载入 6 个示例基本体"))),
+        item("清空场景", run=lambda: (app.scene.clear(), app.note("已清空场景"))),
     ])
 
     editing = Page("编辑", [
-        item("材质颜色", run=app.edit_colour, text=lambda: show_obj()),
+        item("切换对象", run=app.select_next, text=show_obj),
+        item("材质颜色", run=app.edit_colour,
+             text=lambda: "%02x%02x%02x" % tuple(int(v * 255) for v in app.selected().material.color)
+             if app.selected() else "-"),
         item("金属度", kind="param", step=0.1,
              run=lambda d: setattr(app.selected().material, "metallic",
                                    float(np.clip(app.selected().material.metallic + d, 0, 1)))
-             if app.selected() else None,
+             if app.selected() else app.note("场景为空，请先建模"),
              text=lambda: f"{app.selected().material.metallic:.2f}" if app.selected() else "-",
-             edit=lambda: app.edit_number(
-                 "金属度", lambda: app.selected().material.metallic,
-                 lambda v: setattr(app.selected().material, "metallic", float(np.clip(v, 0, 1))))),
+             edit=lambda: app.edit_selected_number(
+                 "金属度 (0~1)", lambda o: o.material.metallic,
+                 lambda o, v: setattr(o.material, "metallic", float(np.clip(v, 0, 1))))),
         item("粗糙度", kind="param", step=0.1,
              run=lambda d: setattr(app.selected().material, "roughness",
                                    float(np.clip(app.selected().material.roughness + d, 0.05, 1)))
-             if app.selected() else None,
+             if app.selected() else app.note("场景为空，请先建模"),
              text=lambda: f"{app.selected().material.roughness:.2f}" if app.selected() else "-",
-             edit=lambda: app.edit_number(
-                 "粗糙度", lambda: app.selected().material.roughness,
-                 lambda v: setattr(app.selected().material, "roughness",
-                                   float(np.clip(v, 0.05, 1))))),
+             edit=lambda: app.edit_selected_number(
+                 "粗糙度 (0.05~1)", lambda o: o.material.roughness,
+                 lambda o, v: setattr(o.material, "roughness", float(np.clip(v, 0.05, 1))))),
         item("纹理样式", run=app.texture_next,
              text=lambda: app.selected().material.texture if app.selected() else "-"),
+        item("纹理密度", kind="param", step=1.0,
+             run=lambda d: setattr(app.selected().material, "texture_scale",
+                                   float(np.clip(app.selected().material.texture_scale + d, 1.0, 12.0)))
+             if app.selected() else app.note("场景为空，请先建模"),
+             text=lambda: f"{app.selected().material.texture_scale:.1f}" if app.selected() else "-",
+             edit=lambda: app.edit_selected_number(
+                 "纹理密度 (1~12)", lambda o: o.material.texture_scale,
+                 lambda o, v: setattr(o.material, "texture_scale", float(np.clip(v, 1.0, 12.0))),
+                 digits=1)),
     ])
 
     transform = Page("变换", [
-        item("移动 X", kind="param", step=0.1, run=lambda d: app.move_selected(0, d),
-             text=lambda: f"{app.selected().transform.position[0]:.2f}" if app.selected() else "-"),
-        item("移动 Y", kind="param", step=0.1, run=lambda d: app.move_selected(1, d),
-             text=lambda: f"{app.selected().transform.position[1]:.2f}" if app.selected() else "-"),
-        item("移动 Z", kind="param", step=0.1, run=lambda d: app.move_selected(2, d),
-             text=lambda: f"{app.selected().transform.position[2]:.2f}" if app.selected() else "-"),
-        item("旋转 Y", kind="param", step=10.0, run=app.rotate_selected,
-             text=lambda: f"{app.selected().transform.rotation[1]:.0f}°" if app.selected() else "-"),
-        item("缩放", kind="param", step=0.1, run=app.scale_selected,
-             text=lambda: f"{app.selected().transform.scale[0]:.2f}" if app.selected() else "-"),
+        item("切换对象", run=app.select_next, text=show_obj),
+        item("移动 X", kind="param", step=0.2, run=lambda d: app.move_selected(0, d),
+             text=lambda: f"{app.selected().transform.position[0]:.2f}" if app.selected() else "-",
+             edit=lambda: app.edit_selected_number(
+                 "位置 X", lambda o: o.transform.position[0],
+                 lambda o, v: app.set_position_axis(0, v))),
+        item("移动 Y", kind="param", step=0.2, run=lambda d: app.move_selected(1, d),
+             text=lambda: f"{app.selected().transform.position[1]:.2f}" if app.selected() else "-",
+             edit=lambda: app.edit_selected_number(
+                 "位置 Y", lambda o: o.transform.position[1],
+                 lambda o, v: app.set_position_axis(1, v))),
+        item("移动 Z", kind="param", step=0.2, run=lambda d: app.move_selected(2, d),
+             text=lambda: f"{app.selected().transform.position[2]:.2f}" if app.selected() else "-",
+             edit=lambda: app.edit_selected_number(
+                 "位置 Z", lambda o: o.transform.position[2],
+                 lambda o, v: app.set_position_axis(2, v))),
+        item("旋转 X", kind="param", step=15.0, run=lambda d: app.rotate_selected(d, 0),
+             text=lambda: f"{app.selected().transform.rotation[0]:.0f}°" if app.selected() else "-",
+             edit=lambda: app.edit_selected_number(
+                 "旋转 X (°)", lambda o: o.transform.rotation[0],
+                 lambda o, v: app.set_rotation_axis(0, v), digits=1)),
+        item("旋转 Y", kind="param", step=15.0, run=lambda d: app.rotate_selected(d, 1),
+             text=lambda: f"{app.selected().transform.rotation[1]:.0f}°" if app.selected() else "-",
+             edit=lambda: app.edit_selected_number(
+                 "旋转 Y (°)", lambda o: o.transform.rotation[1],
+                 lambda o, v: app.set_rotation_axis(1, v), digits=1)),
+        item("旋转 Z", kind="param", step=15.0, run=lambda d: app.rotate_selected(d, 2),
+             text=lambda: f"{app.selected().transform.rotation[2]:.0f}°" if app.selected() else "-",
+             edit=lambda: app.edit_selected_number(
+                 "旋转 Z (°)", lambda o: o.transform.rotation[2],
+                 lambda o, v: app.set_rotation_axis(2, v), digits=1)),
+        item("均匀缩放", kind="param", step=0.1, run=app.scale_selected,
+             text=lambda: f"{app.selected().transform.scale[0]:.2f}" if app.selected() else "-",
+             edit=lambda: app.edit_selected_number(
+                 "均匀缩放", lambda o: o.transform.scale[0],
+                 lambda o, v: app.set_scale_uniform(v))),
+        item("缩放 X", kind="param", step=0.1, run=lambda d: app.scale_axis(0, d),
+             text=lambda: f"{app.selected().transform.scale[0]:.2f}" if app.selected() else "-",
+             edit=lambda: app.edit_selected_number(
+                 "缩放 X", lambda o: o.transform.scale[0],
+                 lambda o, v: app.set_scale_axis(0, v))),
+        item("缩放 Y", kind="param", step=0.1, run=lambda d: app.scale_axis(1, d),
+             text=lambda: f"{app.selected().transform.scale[1]:.2f}" if app.selected() else "-",
+             edit=lambda: app.edit_selected_number(
+                 "缩放 Y", lambda o: o.transform.scale[1],
+                 lambda o, v: app.set_scale_axis(1, v))),
+        item("缩放 Z", kind="param", step=0.1, run=lambda d: app.scale_axis(2, d),
+             text=lambda: f"{app.selected().transform.scale[2]:.2f}" if app.selected() else "-",
+             edit=lambda: app.edit_selected_number(
+                 "缩放 Z", lambda o: o.transform.scale[2],
+                 lambda o, v: app.set_scale_axis(2, v))),
         item("重置变换", run=app.reset_transform),
     ])
 
@@ -463,56 +823,71 @@ def build_menu(app: App):
              edit=lambda: app.edit_number(
                  "光源 X", lambda: app.scene.light.position[0],
                  lambda v: setattr(app.scene.light, "position",
-                                   (v, *app.scene.light.position[1:])))),
+                                   (v, *app.scene.light.position[1:])), digits=1)),
         item("光源 Y", kind="param", step=0.5, run=light_axis(1),
              text=lambda: f"{app.scene.light.position[1]:.1f}",
              edit=lambda: app.edit_number(
                  "光源 Y", lambda: app.scene.light.position[1],
                  lambda v: setattr(app.scene.light, "position",
                                    (app.scene.light.position[0], v,
-                                    app.scene.light.position[2])))),
+                                    app.scene.light.position[2])), digits=1)),
         item("光源 Z", kind="param", step=0.5, run=light_axis(2),
              text=lambda: f"{app.scene.light.position[2]:.1f}",
              edit=lambda: app.edit_number(
                  "光源 Z", lambda: app.scene.light.position[2],
                  lambda v: setattr(app.scene.light, "position",
-                                   (*app.scene.light.position[:2], v)))),
+                                   (*app.scene.light.position[:2], v)), digits=1)),
         item("光强", kind="param", step=0.1,
              run=lambda d: setattr(app.scene.light, "intensity",
                                    float(np.clip(app.scene.light.intensity + d, 0, 3))),
              text=lambda: f"{app.scene.light.intensity:.2f}",
              edit=lambda: app.edit_number(
-                 "光强", lambda: app.scene.light.intensity,
-                 lambda v: setattr(app.scene.light, "intensity", float(np.clip(v, 0, 3))))),
-        item("颜色", run=app.light_color_next, text=lambda: "%02x%02x%02x" % tuple(
+                 "光强 (0~3)", lambda: app.scene.light.intensity,
+                 lambda v: setattr(app.scene.light, "intensity", float(np.clip(v, 0, 3))),
+                 digits=2)),
+        item("光源颜色", run=app.edit_light_colour, text=lambda: "%02x%02x%02x" % tuple(
             int(v * 255) for v in app.scene.light.color)),
-        item("太阳方向", run=app.sun_next, text=lambda: "%02x%02x%02x" % tuple(
-            int(v * 255) for v in app.scene.light.sun_direction)),
+        item("太阳方向", run=app.sun_next, text=app.sun_label),
+        item("环境光", kind="param", step=0.05,
+             run=lambda d: setattr(app.scene.light, "ambient",
+                                   float(np.clip(app.scene.light.ambient + d, 0.05, 1.0))),
+             text=lambda: f"{app.scene.light.ambient:.2f}",
+             edit=lambda: app.edit_number(
+                 "环境光 (0.05~1)", lambda: app.scene.light.ambient,
+                 lambda v: setattr(app.scene.light, "ambient", float(np.clip(v, 0.05, 1.0))),
+                 digits=2)),
+        item("实时阴影", run=app.toggle_shadows,
+             text=lambda: "开" if app.scene.light.shadows else "关"),
     ])
 
     roaming = Page("漫游", [
-        item("放大", run=lambda: app.dolly(1.5)),
-        item("缩小", run=lambda: app.dolly(-1.5)),
-        item("左移", run=lambda: _strafe(app, -1.2)),
-        item("右移", run=lambda: _strafe(app, 1.2)),
-        item("环绕左", run=lambda: _orbit(app, 20)),
-        item("环绕右", run=lambda: _orbit(app, -20)),
-        item("适配选中", run=app.zoom_to_fit),
+        item("放大 (Zoom In)", run=lambda: app.dolly(1.5)),
+        item("缩小 (Zoom Out)", run=lambda: app.dolly(-1.5)),
+        item("左移 (Pan L)", run=lambda: _strafe(app, -1.2)),
+        item("右移 (Pan R)", run=lambda: _strafe(app, 1.2)),
+        item("环绕左 (Orbit L)", run=lambda: app.orbit(20)),
+        item("环绕右 (Orbit R)", run=lambda: app.orbit(-20)),
+        item("适配选中 (Fit)", run=lambda: app.zoom_to_fit(fit_all=False)),
+        item("适配全场景", run=lambda: app.zoom_to_fit(fit_all=True)),
+        item("重置视角", run=app.reset_view),
     ])
 
     def toggle_record():
         if app.recorder.recording:
             app.recorder.stop()
-            app.menu.note(f"停止录制 {len(app.recorder.frames)} 帧", 0)
+            app.note(f"停止录制 {len(app.recorder.frames)} 帧")
         else:
             app.recorder.start()
-            app.menu.note("开始录制", 0)
+            app.note("开始录制")
 
     def toggle_play():
         if app.recorder.playing:
             app.recorder.playing = False
+            app.note("停止播放")
+        elif app.recorder.play():
+            app.note(f"播放中 ({len(app.recorder.frames)} 帧)")
         else:
-            app.recorder.play()
+            app.note("还没有录制帧")
 
     recording = Page("记录", [
         item("录制 开/停", run=toggle_record,
@@ -520,7 +895,8 @@ def build_menu(app: App):
         item("播放 开/停", run=toggle_play,
              text=lambda: "播放中" if app.recorder.playing else "停止"),
         item("保存动画", run=app.save_animation, text=lambda: "record.webp"),
-        item("截屏", run=lambda: app.pending_shot.append(True), text=lambda: "shot-xxx.png"),
+        item("截屏 (无菜单)", run=lambda: app.pending_shot.append(True),
+             text=lambda: f"shot-{app.shot_index:03d}.png"),
     ])
     app.pending_shot = []
     return Menu([modelling, storage, editing, transform, lighting, roaming, recording])
@@ -530,7 +906,8 @@ def _strafe(app, metres):
     camera = app.ocean.camera
     camera.x += math.cos(camera.yaw) * metres
     camera.z -= math.sin(camera.yaw) * metres
+    camera.constrain()
 
 
 def _orbit(app, degrees):
-    app.ocean.camera.yaw = math.radians(degrees) + app.ocean.camera.yaw
+    app.orbit(degrees)
