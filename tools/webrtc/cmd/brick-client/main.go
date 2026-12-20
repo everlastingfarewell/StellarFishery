@@ -13,6 +13,9 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -64,6 +67,54 @@ func openJoystick(path string) (*os.File, []int, []int, error) {
 	return f, axMap, btnMap, nil
 }
 
+// findProcessPIDs scans /proc for processes whose comm equals targetName.
+func findProcessPIDs(targetName string) []int {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	var pids []int
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		comm, err := os.ReadFile(filepath.Join("/proc", e.Name(), "comm"))
+		if err != nil {
+			continue
+		}
+		if strings.TrimSpace(string(comm)) == targetName {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+func pauseMainUI() func() {
+	pids := findProcessPIDs("MainUI")
+	for _, pid := range pids {
+		if err := syscall.Kill(pid, syscall.SIGSTOP); err == nil {
+			log.Printf("[BRICK] Paused MainUI (pid=%d) for exclusive /dev/fb0", pid)
+		}
+	}
+	_ = os.WriteFile("/tmp/stay_awake", []byte("1\n"), 0644)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			_ = os.Remove("/tmp/stay_awake")
+			for _, pid := range pids {
+				_ = syscall.Kill(pid, syscall.SIGCONT)
+			}
+			if len(pids) > 0 {
+				log.Printf("[BRICK] Resumed MainUI (%v)", pids)
+			}
+		})
+	}
+}
+
 func main() {
 	httpAddr := flag.String("http", "0.0.0.0:8090", "signaling HTTP listen address")
 	icePort := flag.Int("ice-tcp-port", 8091, "ICE-TCP passive port (for adb forward)")
@@ -72,6 +123,10 @@ func main() {
 	height := flag.Int("height", 768, "framebuffer height")
 	jsPath := flag.String("js", "/dev/input/js0", "joystick device path")
 	flag.Parse()
+
+	// Pause TrimUI MainUI so it stops fighting /dev/fb0 and stealing joystick input.
+	resumeUI := pauseMainUI()
+	defer resumeUI()
 
 	fb, err := os.OpenFile("/dev/fb0", os.O_RDWR, 0)
 	if err != nil {

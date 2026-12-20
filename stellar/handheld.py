@@ -627,6 +627,42 @@ class Ocean:
         return Image.fromarray(color)
 
 
+def _pause_mainui():
+    """Pause TrimUI MainUI via SIGSTOP so it never fights /dev/fb0 or steals js0 input."""
+    import signal
+
+    paused = []
+    proc = Path("/proc")
+    if proc.is_dir():
+        for entry in proc.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                if (entry / "comm").read_text().strip() == "MainUI":
+                    pid = int(entry.name)
+                    os.kill(pid, signal.SIGSTOP)
+                    paused.append(pid)
+            except OSError:
+                pass
+    try:
+        Path("/tmp/stay_awake").write_text("1\n")
+    except OSError:
+        pass
+
+    def resume():
+        try:
+            Path("/tmp/stay_awake").unlink(missing_ok=True)
+        except OSError:
+            pass
+        for pid in paused:
+            try:
+                os.kill(pid, signal.SIGCONT)
+            except OSError:
+                pass
+
+    return resume
+
+
 def run(frames, initial_height=0.8):
     """Interactive handheld session: water, scene, menu, keyboard and browser."""
     import fcntl
@@ -634,6 +670,15 @@ def run(frames, initial_height=0.8):
 
     from .app import App
     from .input import BUTTONS, Pad
+
+    resume_ui = _pause_mainui()
+    try:
+        _run_fb(frames, initial_height, fcntl, mmap, App, BUTTONS, Pad)
+    finally:
+        resume_ui()
+
+
+def _run_fb(frames, initial_height, fcntl, mmap, App, BUTTONS, Pad):
 
     with open("/dev/fb0", "r+b", buffering=0) as fb:
         def geometry():

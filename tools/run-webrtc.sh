@@ -43,7 +43,7 @@ cleanup() {
         kill "$pid" 2>/dev/null || true
     done
     if [ "$MODE" = "usb" ]; then
-        adb shell "killall stellar-webrtc-client 2>/dev/null || true" >/dev/null 2>&1 || true
+        adb shell "killall stellar-webrtc-client 2>/dev/null || true; killall -CONT MainUI 2>/dev/null || true; rm -f /tmp/stay_awake" >/dev/null 2>&1 || true
         adb forward --remove tcp:8090 >/dev/null 2>&1 || true
         adb forward --remove tcp:8091 >/dev/null 2>&1 || true
     fi
