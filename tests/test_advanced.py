@@ -99,6 +99,68 @@ class GameAndCollisionTests(unittest.TestCase):
         self.assertIn("scatter", game.unlocked)
         self.assertEqual(game.weapon, "scatter")
 
+    def test_auto_swim_scares_fish_and_character_animates(self):
+        from stellar.character import SmoothCameraState, build_character_parts
+        game = FisheryGame(bottom_height)
+        cs = SmoothCameraState()
+        # Walk onshore -> locomotion == "walk"
+        cam_land = Camera(x=-10.0, z=-10.0, height=3.0, max_height=4.0)
+        cs.update(cam_land, third_person=True, dt=0.2, bottom_fn=bottom_height, move_dist=0.8)
+        self.assertEqual(cs.locomotion, "walk")
+        self.assertGreater(cs.boom_blend, 0.5)
+        self.assertGreater(len(build_character_parts(cam_land, cs, 1.0)), 10)
+
+        # Enter deep water -> automatic swim!
+        cam_sea = Camera(x=6.0, z=-10.0, height=0.8)
+        cs.update(cam_sea, third_person=True, dt=0.2, bottom_fn=bottom_height, move_dist=1.0)
+        self.assertEqual(cs.locomotion, "swim")
+
+        # Place a fish within 3m of swimmer -> swimming scares it!
+        f = game.fish[0]
+        f.anchor_x, f.anchor_z = 8.0, -10.0
+        f.radius_x, f.radius_z = 0.0, 0.0
+        f.x, f.z = 8.0, -10.0
+        f.flee_timer = 0.0
+        game.step(0.05, 1.0, 1.0, player_cam=cam_sea, cam_state=cs)
+        self.assertGreater(f.flee_timer, 1.5)
+
+    def test_fishing_rod_cast_dual_stick_qte_and_leaping_catch(self):
+        game = FisheryGame(bottom_height)
+        cam = Camera(x=-1.0, z=-12.0, yaw=math.pi / 2, pitch=0.0, height=1.2, max_height=2.0)
+        self.assertTrue(game.cast_rod(cam, sim_time=0.0, now=0.0))
+        self.assertEqual(game.fishing.state, "casting")
+        # Advance through casting + waiting until fish bites -> qte
+        t = 0.0
+        for _ in range(120):
+            t += 0.04
+            game.step(0.04, t, t)
+            if game.fishing.state == "qte":
+                break
+        self.assertEqual(game.fishing.state, "qte")
+        # Push both sticks forward -> tension decreases; pull back -> tension increases
+        game.fishing.fish_thrashing = False
+        t_start = game.fishing.tension
+        game.update_fishing_qte([0, -32767, 0, -32767], 0.1, t, cam, t)
+        self.assertLess(game.fishing.tension, t_start)
+        t_low = game.fishing.tension
+        game.update_fishing_qte([0, 32767, 0, 32767], 0.1, t, cam, t)
+        self.assertGreater(game.fishing.tension, t_low)
+
+        # Keep tension inside green zone until progress hits 100% -> leaping fish!
+        for i in range(120):
+            if game.fishing.state != "qte":
+                break
+            stick_y = -28000 if game.fishing.tension > 0.60 else 28000
+            game.update_fishing_qte([0, stick_y, 0, stick_y], 0.05, t + i * 0.05, cam, t + i * 0.05)
+        self.assertEqual(game.fishing.state, "leaping")
+        self.assertEqual(game.weapon, "harpoon")
+
+    def test_forest_rocks_and_corals_populated(self):
+        game = FisheryGame(bottom_height)
+        self.assertGreater(len(game.forest), 20)
+        self.assertGreater(len(game.rocks), 5)
+        self.assertGreater(len(game.corals), 15)
+
     def test_app_has_eight_pages_and_nurbs_menu_flow(self):
         app = App(256, 192, 0.8)
         self.assertEqual(len(app.menu.pages), 8)

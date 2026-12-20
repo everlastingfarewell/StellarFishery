@@ -36,6 +36,7 @@ class RemotePad:
         self.last = {}
         self._nav = None
         self._nav_time = 0.0
+        self._hat_prev = (0, 0)
         self.right_pair = ("rx", "ry")
         self.keys_down = set()
         self.connected = False
@@ -76,6 +77,25 @@ class RemotePad:
                         self.activity[name] = max(self.activity[name] * 0.98,
                                                   abs(value - prev) * 0.25)
                     out.append(("axis", name, value))
+                    # Emit crisp 1-shot D-pad edge events for roaming shortcuts
+                    if name == "hatx":
+                        old_x = self._hat_prev[0]
+                        cur_x = -1 if value < -16000 else (1 if value > 16000 else 0)
+                        if cur_x != old_x:
+                            self._hat_prev = (cur_x, self._hat_prev[1])
+                            if cur_x == -1:
+                                out.append(("press", "dpad_left", 1))
+                            elif cur_x == 1:
+                                out.append(("press", "dpad_right", 1))
+                    elif name == "haty":
+                        old_y = self._hat_prev[1]
+                        cur_y = -1 if value < -16000 else (1 if value > 16000 else 0)
+                        if cur_y != old_y:
+                            self._hat_prev = (self._hat_prev[0], cur_y)
+                            if cur_y == -1:
+                                out.append(("press", "dpad_up", 1))
+                            elif cur_y == 1:
+                                out.append(("press", "dpad_down", 1))
             return out
         if t == "key":
             code = msg.get("code", "")
@@ -270,13 +290,27 @@ def run_stream(brick_url="http://127.0.0.1:8090/offer", web_addr="127.0.0.1:8088
                             app.placement_cancel()
                         continue
                     if not overlay_open and name == "b":
-                        app.fire_weapon()
+                        app.primary_action(t0 - start)
                         continue
                     if not overlay_open and name == "x":
                         app.interact_or_switch()
                         continue
+                    if not overlay_open and name == "dpad_left":
+                        app.cycle_equipment(-1)
+                        continue
+                    if not overlay_open and name == "dpad_right":
+                        app.cycle_equipment(+1)
+                        continue
+                    if not overlay_open and name == "dpad_up":
+                        app.adjust_zoom(+1)
+                        continue
+                    if not overlay_open and name == "dpad_down":
+                        app.adjust_zoom(-1)
+                        continue
                     if not overlay_open and name in ("up", "down", "left", "right"):
                         # Browser arrow keys navigate only when overlay is open
+                        continue
+                    if name in ("dpad_left", "dpad_right", "dpad_up", "dpad_down"):
                         continue
                     app.handle_action(name, t0)
                     overlay_open = app.has_overlay()
@@ -290,6 +324,10 @@ def run_stream(brick_url="http://127.0.0.1:8090/offer", web_addr="127.0.0.1:8088
                 direction = pad.navigation(t0)
                 if direction:
                     app.handle_action(direction, t0)
+            elif app.game.fishing.state == "qte":
+                # Dual-stick left/right hand QTE: back=pull rod, forward=give slack!
+                app.game.update_fishing_qte(pad.camera_axes(), dt, t0 - start,
+                                            app.ocean.camera, t0)
             else:
                 app.move_camera_with_collision(pad.camera_axes(), dt, pad.height())
 

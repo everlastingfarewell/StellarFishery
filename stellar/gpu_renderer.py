@@ -12,12 +12,13 @@ import numpy as np
 from PIL import Image
 import wgpu
 
+from .character import build_character_parts
 from .config import SHADERS
 from .handheld import bottom_height, palms
 from .scene import Material, Mesh, Transform, sphere
 
 SHADOW_SIZE = 1024
-MAX_DRAWS = 320
+MAX_DRAWS = 768
 OBJ_STRIDE = 256      # WebGPU minUniformBufferOffsetAlignment = 256 bytes
 FRAME_BYTES = 304     # 2*mat4 (128) + 11*vec4 (176) = 304 bytes
 TEX_IDS = {"plain": 0.0, "checker": 1.0, "stripes": 2.0, "grain": 3.0}
@@ -306,20 +307,27 @@ class GpuWorldRenderer:
         self._water_gpu = self._upload_mesh(w_mesh, cache_key="__water__")
 
     def render_rgba(self, camera, scene, seconds, game=None, third_person=False,
-                    highlight_selected=False, show_light=False):
+                    highlight_selected=False, show_light=False, cam_state=None):
         """Render full 1024x768 GPU frame and return raw RGBA bytes."""
-        # Third-person boom camera mirrors handheld.Ocean.frame()
-        eye_cam = camera
-        if third_person:
-            from .handheld import Camera
-            boom_yaw = camera.yaw - camera.look_offset
-            sy, cy = math.sin(boom_yaw), math.cos(boom_yaw)
-            eye_cam = Camera(
-                camera.x - 3.2 * sy, camera.z - 3.2 * cy,
-                camera.yaw, max(-1.2, camera.pitch - 0.10),
-                camera.height + 1.35, max_height=max(camera.max_height, camera.height + 1.35),
-            )
-            eye_cam.constrain()
+        # Smooth spring-damped boom camera when cam_state is supplied
+        if cam_state is not None:
+            eye_cam = cam_state.eye_camera(camera)
+            show_char = cam_state.boom_blend >= 0.14
+            show_vm = cam_state.boom_blend < 0.35
+        else:
+            eye_cam = camera
+            show_char = third_person
+            show_vm = not third_person
+            if third_person:
+                from .handheld import Camera
+                boom_yaw = camera.yaw - camera.look_offset
+                sy, cy = math.sin(boom_yaw), math.cos(boom_yaw)
+                eye_cam = Camera(
+                    camera.x - 3.2 * sy, camera.z - 3.2 * cy,
+                    camera.yaw, max(-1.2, camera.pitch - 0.10),
+                    camera.height + 1.35, max_height=max(camera.max_height, camera.height + 1.35),
+                )
+                eye_cam.constrain()
 
         self._ensure_terrain(eye_cam)
 
@@ -395,24 +403,25 @@ class GpuWorldRenderer:
                 cast_shadow=True,
             )
 
-        # Third-person 3D player avatar (low-poly sailor/diver)
-        if third_person:
-            vb, ib, cnt = self._upload_mesh(self._avatar_body)
-            is_dive = camera.height < 0
-            suit_col = (0.14, 0.24, 0.34) if is_dive else (0.30, 0.56, 0.58)
-            hat_col = (0.86, 0.68, 0.28) if is_dive else (0.85, 0.66, 0.36)
-            push_draw(vb, ib, cnt,
-                      Transform((camera.x, camera.height - 0.65, camera.z), (0, math.degrees(camera.yaw), 0),
-                                (0.9, 1.5, 0.7)).matrix(),
-                      suit_col, roughness=0.65, cast_shadow=True)
-            push_draw(vb, ib, cnt,
-                      Transform((camera.x, camera.height - 0.05, camera.z), (0, math.degrees(camera.yaw), 0),
-                                (0.72, 0.72, 0.72)).matrix(),
-                      hat_col, roughness=0.55, cast_shadow=True)
+        # Articulated 15-part 3D fisherman/diver character (walk, auto-swim, dive, fishing poses!)
+        if show_char and cam_state is not None:
+            f_state = game.fishing.state if game is not None else "idle"
+            f_tens = game.fishing.tension if game is not None else 0.0
+            for part in build_character_parts(camera, cam_state, seconds, f_state, f_tens):
+                vb, ib, cnt = self._upload_mesh(part.mesh)
+                mat = part.material
+                push_draw(
+                    vb, ib, cnt, part.transform.matrix(), mat.color,
+                    metallic=mat.metallic, roughness=mat.roughness,
+                    texture=mat.texture, tex_scale=mat.texture_scale,
+                    emissive=part.emissive, cast_shadow=part.cast_shadow,
+                )
 
-        # How to Fish world parts (cabin, pier, camp grill/crate/board, palms, fish, bolts, viewmodel)
+        # How to Fish world parts (cabin, pier, camp, forest, rocks, corals, palms, fish, rod, weapon)
         if game is not None:
-            parts = game.world_parts(eye_cam, seconds, palms, include_viewmodel=(not third_person))
+            is_swim = cam_state is not None and cam_state.swim_blend > 0.4
+            parts = game.world_parts(eye_cam, seconds, palms, include_viewmodel=show_vm,
+                                     player_cam=camera, swimming=is_swim)
             for part in parts:
                 vb, ib, cnt = self._upload_mesh(part.mesh)
                 mat = part.material
@@ -515,7 +524,8 @@ class GpuWorldRenderer:
         return bytes(raw)
 
     def render_image(self, camera, scene, seconds, game=None, third_person=False,
-                     highlight_selected=False, show_light=False):
+                     highlight_selected=False, show_light=False, cam_state=None):
         raw = self.render_rgba(camera, scene, seconds, game=game, third_person=third_person,
-                               highlight_selected=highlight_selected, show_light=show_light)
+                               highlight_selected=highlight_selected, show_light=show_light,
+                               cam_state=cam_state)
         return Image.frombytes("RGBA", (self.width, self.height), raw).convert("RGB")

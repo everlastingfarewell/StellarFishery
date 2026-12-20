@@ -1,9 +1,15 @@
-"""How to Fish 3D gameplay, low-poly procedural assets, coastal camp & collision.
+"""How to Fish 3D gameplay, fishing rod QTE, forest/reefs, camp & collision.
 
-Builds all world structures (architectural cabin with walls/door/windows, pier,
-camp grill, ammo crate, mission board), 3D palm trees, 3D swimming fish schools,
-low-poly weapons, food items, ballistic fish hunting, food processing, mission
-orders, shop upgrades, and 3D AABB/cylinder sliding collision detection.
+Includes:
+- Complete fishing -> dual-stick QTE tension fight -> airborne shoot bonus loop
+- Articulated 3D bending fishing rod, taut 3D line & floating red/white bobber
+- Low-poly weapons (Harpoon, Scattergun, Shock Launcher) & ballistic fish hunting
+- 5 swimming 3D marine species that flee when the player swims nearby
+- Coastal camp (architectural cabin with walls/windows/hinged door, pier,
+  glowing grill, cooked dishes, ammo crate, mission board)
+- Rich coastal environment: inland tropical forest (broadleaf + pine + bushes),
+  coastal boulders & sea stacks, and underwater colorful coral reefs
+- Real-time 3D sliding AABB collision detection
 """
 from dataclasses import dataclass, field
 import math
@@ -11,7 +17,8 @@ import random
 
 import numpy as np
 
-from .scene import Material, Mesh, SceneObject, Transform, cone, cube, cylinder, frustum, prism, sphere
+from .scene import Material, Mesh, Transform, cone, cube, cylinder, frustum, prism, sphere
+
 
 # --------------------------------------------------------------------------
 # Low-poly procedural mesh helpers (all pure primitive compositions)
@@ -47,7 +54,7 @@ class RenderPart:
     """One colored/textured 3D mesh instance for the GPU/CPU renderer."""
     mesh: Mesh
     material: Material
-    transform: Transform = field(default_factory=Transform)
+    transform: object = field(default_factory=Transform)
     emissive: float = 0.0
     tag: str = ""
     cast_shadow: bool = True
@@ -121,7 +128,6 @@ def palm_tree_meshes():
         for i in range(7):
             ang = i * (360.0 / 7.0)
             rad = math.radians(ang)
-            # Two-segment arching frond
             inner = _transform_mesh(
                 cube(1.0),
                 pos=(cx + math.cos(rad) * 0.85, cy + 0.15, math.sin(rad) * 0.85),
@@ -138,8 +144,87 @@ def palm_tree_meshes():
     return _cached("palm_trunk", build_trunk), _cached("palm_crown", build_crown)
 
 
+def forest_broadleaf_meshes():
+    """Multi-cluster tropical rainforest tree (trunk + lush layered foliage canopy)."""
+    def build_trunk():
+        base = _transform_mesh(frustum(6, 0.40, 0.26, 2.8), (0, 1.4, 0))
+        b1 = _transform_mesh(frustum(5, 0.18, 0.10, 1.6), (0.55, 3.0, 0.2), rot=(0, 20, -28))
+        b2 = _transform_mesh(frustum(5, 0.16, 0.09, 1.5), (-0.50, 2.9, -0.3), rot=(15, -15, 25))
+        return merge_meshes([base, b1, b2])
+
+    def build_canopy():
+        c0 = _transform_mesh(sphere(1.65, rings=5, segments=7), (0.0, 4.3, 0.0), scale=(1.15, 0.78, 1.15))
+        c1 = _transform_mesh(sphere(1.25, rings=5, segments=7), (1.05, 3.7, 0.45), scale=(1.0, 0.75, 1.0))
+        c2 = _transform_mesh(sphere(1.20, rings=5, segments=7), (-0.95, 3.6, -0.55), scale=(1.05, 0.78, 0.95))
+        c3 = _transform_mesh(sphere(1.05, rings=4, segments=6), (0.15, 5.1, -0.25), scale=(1.0, 0.72, 1.0))
+        return merge_meshes([c0, c1, c2, c3])
+
+    return _cached("forest_trunk", build_trunk), _cached("forest_canopy", build_canopy)
+
+
+def pine_tree_meshes():
+    """Tall tiered coastal pine / casuarina tree."""
+    def build_trunk():
+        return _transform_mesh(frustum(6, 0.26, 0.12, 2.2), (0, 1.1, 0))
+
+    def build_needles():
+        t1 = _transform_mesh(cone(1.65, 2.3, segments=7), (0, 2.8, 0))
+        t2 = _transform_mesh(cone(1.30, 2.1, segments=7), (0, 4.1, 0), rot=(0, 25, 0))
+        t3 = _transform_mesh(cone(0.90, 1.8, segments=7), (0, 5.3, 0), rot=(0, 50, 0))
+        return merge_meshes([t1, t2, t3])
+
+    return _cached("pine_trunk", build_trunk), _cached("pine_needles", build_needles)
+
+
+def bush_mesh():
+    def build():
+        b1 = _transform_mesh(sphere(0.62, rings=4, segments=6), (0.0, 0.35, 0.0), scale=(1.2, 0.75, 1.1))
+        b2 = _transform_mesh(sphere(0.45, rings=4, segments=6), (0.45, 0.28, 0.25), scale=(1.0, 0.72, 1.0))
+        b3 = _transform_mesh(sphere(0.42, rings=4, segments=6), (-0.42, 0.26, -0.20), scale=(1.0, 0.70, 1.0))
+        return merge_meshes([b1, b2, b3])
+    return _cached("forest_bush", build)
+
+
+def rock_cluster_mesh(variant=0):
+    """Multi-faceted coastal rock outcrop / sea stack mesh."""
+    def build():
+        if variant == 1:
+            # Tall dramatic sea stack
+            r1 = _transform_mesh(frustum(6, 1.9, 1.15, 3.6), (0.0, 1.6, 0.0), rot=(4, 15, -5))
+            r2 = _transform_mesh(frustum(5, 1.25, 0.65, 2.2), (1.25, 0.9, 0.55), rot=(-6, 40, 10))
+            r3 = _transform_mesh(frustum(5, 1.1, 0.55, 1.4), (-1.1, 0.55, -0.65), rot=(8, -20, -12))
+            return merge_meshes([r1, r2, r3])
+        # Low jagged coastal boulder cluster
+        r1 = _transform_mesh(frustum(6, 1.45, 0.85, 1.4), (0.0, 0.55, 0.0), rot=(6, 10, -4))
+        r2 = _transform_mesh(frustum(5, 1.0, 0.55, 1.05), (0.95, 0.38, -0.45), rot=(-5, 35, 9))
+        r3 = _transform_mesh(frustum(5, 0.85, 0.45, 0.85), (-0.75, 0.32, 0.55), rot=(4, -25, -8))
+        return merge_meshes([r1, r2, r3])
+    return _cached(f"rock_cluster_{variant}", build)
+
+
+def coral_mesh(variant=0):
+    """Underwater staghorn / brain coral formation."""
+    def build():
+        if variant == 0:
+            # Branching staghorn coral
+            branches = [
+                _transform_mesh(frustum(5, 0.14, 0.07, 0.95), (0.0, 0.45, 0.0), rot=(6, 0, 5)),
+                _transform_mesh(frustum(5, 0.12, 0.06, 0.80), (0.28, 0.55, 0.12), rot=(18, 25, -26)),
+                _transform_mesh(frustum(5, 0.11, 0.05, 0.78), (-0.25, 0.52, -0.15), rot=(-16, -20, 28)),
+                _transform_mesh(frustum(5, 0.10, 0.05, 0.70), (0.10, 0.50, -0.26), rot=(-28, 10, -10)),
+                _transform_mesh(frustum(5, 0.10, 0.05, 0.72), (-0.12, 0.48, 0.25), rot=(26, -15, 12)),
+            ]
+            return merge_meshes(branches)
+        # Brain coral domes
+        d1 = _transform_mesh(sphere(0.52, rings=5, segments=7), (0.0, 0.24, 0.0), scale=(1.1, 0.75, 1.0))
+        d2 = _transform_mesh(sphere(0.36, rings=4, segments=6), (0.42, 0.18, 0.22), scale=(1.0, 0.78, 1.0))
+        d3 = _transform_mesh(sphere(0.30, rings=4, segments=6), (-0.35, 0.15, -0.18), scale=(1.0, 0.75, 1.0))
+        return merge_meshes([d1, d2, d3])
+    return _cached(f"coral_{variant}", build)
+
+
 def weapon_parts(weapon_id: str):
-    """Low-poly 3D gun/harpoon meshes in weapon-local space (+Z forward)."""
+    """Low-poly 3D gun meshes in weapon-local space (+Z forward)."""
     if weapon_id == "scatter":
         return [
             (_cached("w_sc_stock", lambda: _transform_mesh(cube(1.0), (0, -0.05, -0.18), scale=(0.09, 0.12, 0.40))),
@@ -160,7 +245,7 @@ def weapon_parts(weapon_id: str):
             (_cached("w_sh_grip", lambda: _transform_mesh(cube(1.0), (0, -0.10, -0.10), rot=(18, 0, 0), scale=(0.07, 0.18, 0.09))),
              Material(color=(0.20, 0.22, 0.24), roughness=0.75)),
         ]
-    # Default: Harpoon Gun
+    # Harpoon Gun
     return [
         (_cached("w_hp_stock", lambda: _transform_mesh(cube(1.0), (0, -0.04, -0.15), scale=(0.08, 0.10, 0.44))),
          Material(color=(0.62, 0.42, 0.24), roughness=0.70, texture="grain")),
@@ -169,6 +254,98 @@ def weapon_parts(weapon_id: str):
         (_cached("w_hp_tip", lambda: _transform_mesh(cone(0.045, 0.20, 6), (0, 0.03, 0.66), rot=(90, 0, 0))),
          Material(color=(0.90, 0.74, 0.28), metallic=0.92, roughness=0.18)),
     ]
+
+
+def build_fishing_rod_parts(origin, right, up, fwd, bend=0.0, cast_pitch=0.0):
+    """Build multi-segment flexing 3D fishing rod and return (parts, world_tip_pos)."""
+    parts = []
+    cork = Material(color=(0.66, 0.46, 0.28), roughness=0.78, texture="grain")
+    reel_mat = Material(color=(0.86, 0.72, 0.28), metallic=0.90, roughness=0.22)
+    shaft_mat = Material(color=(0.22, 0.28, 0.34), metallic=0.55, roughness=0.35)
+    tip_mat = Material(color=(0.95, 0.32, 0.22), roughness=0.40)
+
+    # Rotate rod direction upward by cast_pitch (radians)
+    ca, sa = math.cos(cast_pitch), math.sin(cast_pitch)
+    r_fwd = fwd * ca + up * sa
+    r_up = up * ca - fwd * sa
+
+    def seg_part(p0, p1, radius, mat, emissive=0.0):
+        vec = p1 - p0
+        length = float(np.linalg.norm(vec))
+        if length < 1e-4:
+            return
+        mid = (p0 + p1) * 0.5
+        d = vec / length
+        yaw_deg = math.degrees(math.atan2(d[0], d[2]))
+        horiz = math.hypot(d[0], d[2]) or 1e-5
+        pitch_deg = -math.degrees(math.atan2(d[1], horiz))
+        parts.append(RenderPart(
+            _cached("rod_seg", lambda: _transform_mesh(cylinder(1.0, 1.0, 6), rot=(90, 0, 0))),
+            mat,
+            Transform((float(mid[0]), float(mid[1]), float(mid[2])),
+                      (pitch_deg, yaw_deg, 0.0), (radius, radius, length)),
+            emissive=emissive, tag="fishing_rod", cast_shadow=False,
+        ))
+
+    # Cork handle & brass spinning reel
+    h0 = origin - r_fwd * 0.16
+    h1 = origin + r_fwd * 0.26
+    seg_part(h0, h1, 0.026, cork)
+    reel_p = origin + r_fwd * 0.12 - r_up * 0.06
+    parts.append(RenderPart(
+        _cached("rod_reel", lambda: cylinder(0.048, 0.075, 8)), reel_mat,
+        Transform((float(reel_p[0]), float(reel_p[1]), float(reel_p[2])), (0, 0, 90)),
+        tag="fishing_rod", cast_shadow=False,
+    ))
+
+    # 5 flexible rod segments bending smoothly downward under line tension!
+    prev = h1
+    total_len = 1.65
+    segs = 5
+    for i in range(1, segs + 1):
+        t = i / segs
+        # Quadratic droop under tension + slight natural upward bow at rest
+        droop = -bend * 0.85 * (t * t) + 0.18 * t * (1.0 - 0.6 * bend)
+        pt = h1 + r_fwd * (total_len * t) + r_up * droop
+        radius = 0.017 * (1.0 - 0.58 * t)
+        mat = tip_mat if i == segs else shaft_mat
+        seg_part(prev, pt, radius, mat, emissive=0.2 if i == segs else 0.0)
+        prev = pt
+
+    return parts, prev
+
+
+def build_fishing_line_parts(tip_pos, bob_pos, tension=0.3):
+    """Build visible taut/curved 3D fishing line from rod tip to bobber."""
+    parts = []
+    line_mat = Material(
+        color=(1.0, 0.35, 0.25) if tension > 0.78 else (0.92, 0.96, 1.0),
+        roughness=0.3,
+    )
+    segs = 6
+    sag = max(0.0, (0.55 - tension)) * 0.85
+    prev = tip_pos
+    for i in range(1, segs + 1):
+        t = i / segs
+        pt = tip_pos * (1.0 - t) + bob_pos * t
+        pt = pt + np.array([0.0, -4.0 * t * (1.0 - t) * sag, 0.0], np.float32)
+        vec = pt - prev
+        length = float(np.linalg.norm(vec))
+        if length > 1e-4:
+            mid = (prev + pt) * 0.5
+            d = vec / length
+            yaw_deg = math.degrees(math.atan2(d[0], d[2]))
+            horiz = math.hypot(d[0], d[2]) or 1e-5
+            pitch_deg = -math.degrees(math.atan2(d[1], horiz))
+            parts.append(RenderPart(
+                _cached("rod_seg", lambda: _transform_mesh(cylinder(1.0, 1.0, 6), rot=(90, 0, 0))),
+                line_mat,
+                Transform((float(mid[0]), float(mid[1]), float(mid[2])),
+                          (pitch_deg, yaw_deg, 0.0), (0.008, 0.008, length)),
+                emissive=0.55, tag="fishing_line", cast_shadow=False,
+            ))
+        prev = pt
+    return parts
 
 
 def build_cabin_parts(cx, cz, ground_y, door_open=False):
@@ -181,17 +358,10 @@ def build_cabin_parts(cx, cz, ground_y, door_open=False):
     door_mat = Material(color=(0.52, 0.32, 0.18), roughness=0.68, texture="grain")
     base_y = ground_y
 
-    # Floor deck
-    parts.append(RenderPart(
-        _cached("cab_floor", lambda: cube(1.0)), frame_mat,
-        Transform((cx, base_y + 0.10, cz), (0, 0, 0), (4.4, 0.20, 4.0)), tag="cabin"
-    ))
-    # Back wall (-X)
-    parts.append(RenderPart(
-        _cached("cab_box", lambda: cube(1.0)), wall_mat,
-        Transform((cx - 2.0, base_y + 1.45, cz), (0, 0, 0), (0.24, 2.5, 3.8)), tag="cabin"
-    ))
-    # Side walls (-Z, +Z) split around glass windows
+    parts.append(RenderPart(_cached("cab_floor", lambda: cube(1.0)), frame_mat,
+                            Transform((cx, base_y + 0.10, cz), (0, 0, 0), (4.4, 0.20, 4.0)), tag="cabin"))
+    parts.append(RenderPart(_cached("cab_box", lambda: cube(1.0)), wall_mat,
+                            Transform((cx - 2.0, base_y + 1.45, cz), (0, 0, 0), (0.24, 2.5, 3.8)), tag="cabin"))
     for side in (-1, 1):
         wz = cz + side * 1.82
         parts.append(RenderPart(_cached("cab_box", lambda: cube(1.0)), wall_mat,
@@ -202,7 +372,6 @@ def build_cabin_parts(cx, cz, ground_y, door_open=False):
                                 Transform((cx, base_y + 0.62, wz), (0, 0, 0), (1.2, 0.85, 0.22)), tag="cabin"))
         parts.append(RenderPart(_cached("cab_box", lambda: cube(1.0)), wall_mat,
                                 Transform((cx, base_y + 2.35, wz), (0, 0, 0), (1.2, 0.70, 0.22)), tag="cabin"))
-        # Glass window pane + wood mullions
         parts.append(RenderPart(_cached("cab_box", lambda: cube(1.0)), glass_mat,
                                 Transform((cx, base_y + 1.52, wz), (0, 0, 0), (1.16, 0.92, 0.08)),
                                 emissive=0.18, tag="cabin_window"))
@@ -211,7 +380,6 @@ def build_cabin_parts(cx, cz, ground_y, door_open=False):
         parts.append(RenderPart(_cached("cab_box", lambda: cube(1.0)), frame_mat,
                                 Transform((cx, base_y + 1.52, wz), (0, 0, 0), (1.18, 0.08, 0.16)), tag="cabin"))
 
-    # Front wall (+X, facing the ocean) with doorway opening!
     fx = cx + 2.0
     parts.append(RenderPart(_cached("cab_box", lambda: cube(1.0)), wall_mat,
                             Transform((fx, base_y + 1.45, cz - 1.25), (0, 0, 0), (0.24, 2.5, 1.3)), tag="cabin"))
@@ -220,7 +388,6 @@ def build_cabin_parts(cx, cz, ground_y, door_open=False):
     parts.append(RenderPart(_cached("cab_box", lambda: cube(1.0)), wall_mat,
                             Transform((fx, base_y + 2.40, cz), (0, 0, 0), (0.24, 0.62, 1.2)), tag="cabin"))
 
-    # Hinged wooden door + brass knob (swings open 82 deg when door_open=True!)
     if door_open:
         door_pos = (fx + 0.56, base_y + 1.14, cz - 0.54)
         door_rot = (0, 82, 0)
@@ -230,40 +397,36 @@ def build_cabin_parts(cx, cz, ground_y, door_open=False):
     parts.append(RenderPart(_cached("cab_box", lambda: cube(1.0)), door_mat,
                             Transform(door_pos, door_rot, (0.12, 1.92, 1.14)), tag="cabin_door"))
 
-    # Pitched gable roof + chimney
-    parts.append(RenderPart(
-        _cached("cab_roof", lambda: frustum(4, 3.6, 0.45, 1.35)), roof_mat,
-        Transform((cx, base_y + 3.35, cz), (0, 45, 0), (1.05, 1.0, 0.96)), tag="cabin_roof"
-    ))
-    parts.append(RenderPart(
-        _cached("cab_box", lambda: cube(1.0)), Material(color=(0.45, 0.42, 0.40), roughness=0.85),
-        Transform((cx - 0.9, base_y + 3.85, cz + 0.8), (0, 0, 0), (0.48, 1.1, 0.48)), tag="cabin"
-    ))
+    parts.append(RenderPart(_cached("cab_roof", lambda: frustum(4, 3.6, 0.45, 1.35)), roof_mat,
+                            Transform((cx, base_y + 3.35, cz), (0, 45, 0), (1.05, 1.0, 0.96)), tag="cabin_roof"))
+    parts.append(RenderPart(_cached("cab_box", lambda: cube(1.0)), Material(color=(0.45, 0.42, 0.40), roughness=0.85),
+                            Transform((cx - 0.9, base_y + 3.85, cz + 0.8), (0, 0, 0), (0.48, 1.1, 0.48)), tag="cabin"))
     return parts
 
 
 # --------------------------------------------------------------------------
-# Fish, Weapons, Recipes, Missions (How to Fish core loop)
+# Fish, Weapons, Recipes, Missions, Fishing QTE State
 # --------------------------------------------------------------------------
 SPECIES_INFO = {
-    "silverside":    {"name": "银汉鱼",   "price": 15, "radius": 0.42, "color": (0.72, 0.85, 0.86), "metallic": 0.45, "roughness": 0.25},
-    "butterflyfish": {"name": "热带蝴蝶鱼", "price": 30, "radius": 0.48, "color": (0.96, 0.78, 0.24), "metallic": 0.15, "roughness": 0.35},
-    "stingray":      {"name": "魔鬼鳐",   "price": 55, "radius": 0.75, "color": (0.52, 0.48, 0.40), "metallic": 0.10, "roughness": 0.55},
-    "mackerel":      {"name": "青花鲭鱼", "price": 45, "radius": 0.52, "color": (0.34, 0.62, 0.72), "metallic": 0.55, "roughness": 0.22},
-    "moon_jelly":    {"name": "海月水母", "price": 70, "radius": 0.56, "color": (0.78, 0.66, 0.96), "metallic": 0.20, "roughness": 0.15},
+    "silverside":    {"name": "银汉鱼",     "price": 15, "radius": 0.42, "color": (0.72, 0.85, 0.86), "metallic": 0.45, "roughness": 0.25, "strength": 0.42},
+    "butterflyfish": {"name": "热带蝴蝶鱼", "price": 30, "radius": 0.48, "color": (0.96, 0.78, 0.24), "metallic": 0.15, "roughness": 0.35, "strength": 0.52},
+    "stingray":      {"name": "魔鬼鳐",     "price": 55, "radius": 0.75, "color": (0.52, 0.48, 0.40), "metallic": 0.10, "roughness": 0.55, "strength": 0.68},
+    "mackerel":      {"name": "青花鲭鱼",   "price": 45, "radius": 0.52, "color": (0.34, 0.62, 0.72), "metallic": 0.55, "roughness": 0.22, "strength": 0.60},
+    "moon_jelly":    {"name": "海月水母",   "price": 70, "radius": 0.56, "color": (0.78, 0.66, 0.96), "metallic": 0.20, "roughness": 0.15, "strength": 0.64},
 }
 
 WEAPONS = {
+    "rod":     {"name": "海钓竿",     "cost": 0,   "pellets": 0, "spread": 0.0,   "speed": 0.0,  "blast": 0.0, "ammo_use": 0},
     "harpoon": {"name": "鱼叉枪",     "cost": 0,   "pellets": 1, "spread": 0.0,   "speed": 26.0, "blast": 0.0, "ammo_use": 1},
     "scatter": {"name": "散弹鱼枪",   "cost": 80,  "pellets": 5, "spread": 0.085, "speed": 24.0, "blast": 0.0, "ammo_use": 1},
     "shock":   {"name": "震荡鱼雷枪", "cost": 160, "pellets": 1, "spread": 0.0,   "speed": 18.0, "blast": 2.8, "ammo_use": 2},
 }
 
 RECIPES = [
-    {"id": "grilled_silver", "name": "烤银汉鱼",   "ingredients": {"silverside": 2},                   "value": 45,  "color": (0.86, 0.56, 0.26)},
-    {"id": "pan_butterfly",  "name": "香煎蝴蝶鱼", "ingredients": {"butterflyfish": 1, "silverside": 1}, "value": 75,  "color": (0.95, 0.74, 0.24)},
-    {"id": "canned_fish",    "name": "黄金鱼罐头", "ingredients": {"mackerel": 1, "butterflyfish": 1},  "value": 120, "color": (0.88, 0.72, 0.22)},
-    {"id": "deep_sashimi",   "name": "深海刺身拼盘", "ingredients": {"stingray": 1, "moon_jelly": 1},   "value": 210, "color": (0.94, 0.52, 0.58)},
+    {"id": "grilled_silver", "name": "烤银汉鱼",     "ingredients": {"silverside": 2},                   "value": 45,  "color": (0.86, 0.56, 0.26)},
+    {"id": "pan_butterfly",  "name": "香煎蝴蝶鱼",   "ingredients": {"butterflyfish": 1, "silverside": 1}, "value": 75,  "color": (0.95, 0.74, 0.24)},
+    {"id": "canned_fish",    "name": "黄金鱼罐头",   "ingredients": {"mackerel": 1, "butterflyfish": 1},  "value": 120, "color": (0.88, 0.72, 0.22)},
+    {"id": "deep_sashimi",   "name": "深海刺身拼盘", "ingredients": {"stingray": 1, "moon_jelly": 1},     "value": 210, "color": (0.94, 0.52, 0.58)},
 ]
 
 MISSIONS = [
@@ -272,6 +435,40 @@ MISSIONS = [
     {"title": "远洋罐头补给", "dish": "canned_fish",    "need": 1, "reward": 160},
     {"title": "星际宴会拼盘", "dish": "deep_sashimi",   "need": 1, "reward": 280},
 ]
+
+
+@dataclass
+class FishingState:
+    """State machine for casting, waiting, dual-stick tension QTE, and airborne catch."""
+    state: str = "idle"          # idle | casting | waiting | qte | leaping
+    timer: float = 0.0
+    wait_duration: float = 2.4
+    bob_x: float = 0.0
+    bob_y: float = 0.0
+    bob_z: float = 0.0
+    cast_start: tuple = (0.0, 1.5, 0.0)
+    cast_target: tuple = (4.0, 0.0, -10.0)
+    # QTE dual-stick tension variables
+    tension: float = 0.50        # 0..1 (safe green zone: 0.28..0.76)
+    safe_lo: float = 0.28
+    safe_hi: float = 0.76
+    progress: float = 0.0        # 0..1 reel completion
+    snap_risk: float = 0.0       # 0..1 line break risk (too tight)
+    slack_risk: float = 0.0      # 0..1 unhook risk (too loose)
+    fish_thrashing: bool = False
+    thrash_timer: float = 0.8
+    hooked_species: str = "silverside"
+    hand_pull: float = 0.0       # combined left/right stick pull (-1 push forward, +1 pull back)
+    left_hand: float = 0.0
+    right_hand: float = 0.0
+    # Airborne leaping fish (How to Fish shoot-bonus stage!)
+    leap_x: float = 0.0
+    leap_y: float = 0.0
+    leap_z: float = 0.0
+    leap_vx: float = 0.0
+    leap_vy: float = 0.0
+    leap_vz: float = 0.0
+    leap_shot: bool = False
 
 
 @dataclass
@@ -290,18 +487,47 @@ class FishEntity:
     y: float = -1.0
     z: float = 0.0
     yaw: float = 0.0
+    flee_timer: float = 0.0
+    flee_dx: float = 0.0
+    flee_dz: float = 0.0
+    flee_off_x: float = 0.0
+    flee_off_z: float = 0.0
 
-    def update(self, t, bottom_fn):
+    def scare(self, away_x, away_z, duration=2.6):
+        d = math.hypot(away_x, away_z) or 1.0
+        self.flee_dx = away_x / d
+        self.flee_dz = away_z / d
+        self.flee_timer = max(self.flee_timer, duration)
+
+    def update(self, t, dt, bottom_fn):
         if not self.alive:
             if t >= self.respawn_at:
                 self.alive = True
+                self.flee_timer = 0.0
+                self.flee_off_x = 0.0
+                self.flee_off_z = 0.0
             else:
                 return
         a = self.phase + t * self.speed
-        self.x = self.anchor_x + self.radius_x * math.sin(a)
-        self.z = self.anchor_z + self.radius_z * math.cos(a)
+        base_x = self.anchor_x + self.radius_x * math.sin(a)
+        base_z = self.anchor_z + self.radius_z * math.cos(a)
         dx = self.radius_x * math.cos(a) * self.speed
         dz = -self.radius_z * math.sin(a) * self.speed
+
+        if self.flee_timer > 0.0 and dt > 0.0:
+            self.flee_timer = max(0.0, self.flee_timer - dt)
+            burst = 5.4 * (0.45 + 0.55 * min(1.0, self.flee_timer / 1.5))
+            self.flee_off_x = float(np.clip(self.flee_off_x + self.flee_dx * burst * dt, -14.0, 14.0))
+            self.flee_off_z = float(np.clip(self.flee_off_z + self.flee_dz * burst * dt, -14.0, 14.0))
+            dx, dz = self.flee_dx, self.flee_dz
+        elif dt > 0.0 and (abs(self.flee_off_x) > 0.01 or abs(self.flee_off_z) > 0.01):
+            # Calmly drift back toward home shoal
+            decay = math.exp(-0.45 * dt)
+            self.flee_off_x *= decay
+            self.flee_off_z *= decay
+
+        self.x = max(1.0, base_x + self.flee_off_x)
+        self.z = base_z + self.flee_off_z
         self.yaw = math.atan2(dx, dz)
         bed = float(bottom_fn(self.x, self.z))
         bob = 0.16 * math.sin(a * 2.1 + self.phase)
@@ -346,7 +572,7 @@ class Ripple:
 
 
 class FisheryGame:
-    """How to Fish gameplay state, coastal camp stations and 3D collision."""
+    """How to Fish gameplay state, fishing QTE, coastal forest/reefs & 3D collision."""
 
     def __init__(self, bottom_fn):
         self.bottom_fn = bottom_fn
@@ -354,8 +580,9 @@ class FisheryGame:
         self.collision_enabled = True
         self.coins = 50
         self.ammo = 16
-        self.weapon = "harpoon"
-        self.unlocked = ["harpoon"]
+        self.weapon = "rod"
+        self.last_gun = "harpoon"
+        self.unlocked = ["rod", "harpoon"]
         self.raw_fish = {k: 0 for k in SPECIES_INFO}
         self.cooked = {r["id"]: 0 for r in RECIPES}
         self.mission_index = 0
@@ -364,37 +591,100 @@ class FisheryGame:
         self.door_open = False
         self.fire_cooldown = 0.0
         self.recoil = 0.0
+        self.fishing = FishingState()
         self.projectiles = []
         self.particles = []
         self.ripples = []
-        self.cooked_props = []      # (recipe_id, (x, y, z)) displayed at camp table
+        self.cooked_props = []
         self.banner_text = ""
         self.banner_until = 0.0
+        self._last_scare_msg = -10.0
+        self._last_swim_ripple = -10.0
         self._rng = random.Random(2026)
 
-        # Coastal camp coordinates on beach & shore
+        # Coastal camp coordinates
         self.cabin_pos = (-15.0, -10.0)
         self.grill_pos = (-8.8, -9.2)
         self.crate_pos = (-8.8, -12.6)
         self.board_pos = (-8.8, -6.2)
         self.pier_z = -12.0
 
-        # Populate rich 3D fish schools near pier, shallow cove, mid-shelf and deep sea
+        # Generate deterministic rich world features: rocks/sea stacks, forest & coral reefs
+        self.rocks = self._build_rock_sites()
+        self.forest = self._build_forest_sites()
+        self.corals = self._build_coral_sites()
         self.fish = self._spawn_fish_population()
+
+    def _build_rock_sites(self):
+        """Coastal boulders & dramatic sea stacks: (x, z, scale, yaw_deg, variant)."""
+        return [
+            # Shoreline & shallow sea stacks framing the fishing cove
+            (5.5, -2.5, 1.15, 25, 1),
+            (11.5, -21.0, 1.35, 110, 1),
+            (-3.8, -22.5, 0.95, 40, 0),
+            (-4.2, 2.5, 1.05, 160, 0),
+            (16.0, -7.0, 1.45, 70, 1),
+            (3.2, -19.0, 0.85, 210, 0),
+            (-11.5, -2.0, 0.90, 95, 0),
+            (-13.0, -21.0, 1.05, 145, 0),
+        ]
+
+    def _build_forest_sites(self):
+        """Inland lush forest (broadleaf trees, pines, bushes): (x, z, kind, scale, yaw_deg)."""
+        rng = random.Random(909)
+        sites = []
+        cx, cz = self.cabin_pos
+        for gx in range(-44, -13, 6):
+            for gz in range(-42, 26, 6):
+                x = gx + rng.uniform(-2.0, 2.0)
+                z = gz + rng.uniform(-2.0, 2.0)
+                if math.hypot(x - cx, z - cz) < 5.2:
+                    continue
+                if float(self.bottom_fn(x, z)) < 1.3:
+                    continue
+                roll = rng.random()
+                if roll < 0.44:
+                    kind = "broadleaf"
+                    sc = rng.uniform(0.85, 1.28)
+                elif roll < 0.74:
+                    kind = "pine"
+                    sc = rng.uniform(0.85, 1.35)
+                else:
+                    kind = "bush"
+                    sc = rng.uniform(0.85, 1.30)
+                sites.append((x, z, kind, sc, rng.uniform(0, 360)))
+        return sites
+
+    def _build_coral_sites(self):
+        """Underwater colorful coral reef clusters: (x, z, variant, scale, yaw_deg, color)."""
+        rng = random.Random(515)
+        palette = [
+            (0.95, 0.42, 0.56),   # reef pink
+            (0.96, 0.55, 0.24),   # coral orange
+            (0.68, 0.44, 0.92),   # sea violet
+            (0.32, 0.84, 0.68),   # turquoise staghorn
+            (0.94, 0.78, 0.28),   # golden brain coral
+        ]
+        corals = []
+        for _ in range(34):
+            x = rng.uniform(2.5, 24.0)
+            z = rng.uniform(-26.0, 10.0)
+            if float(self.bottom_fn(x, z)) > -0.7:
+                continue
+            corals.append((
+                x, z, rng.randint(0, 1), rng.uniform(0.8, 1.55),
+                rng.uniform(0, 360), rng.choice(palette),
+            ))
+        return corals
 
     def _spawn_fish_population(self):
         rng = random.Random(777)
         school = []
         zones = [
-            # Nearshore silversides right around the pier & shallow cove (easy starter targets!)
-            ("silverside", 1.5, 6.5, -20.0, 4.0, -0.55, 16),
-            # Mid-shelf butterflyfish
+            ("silverside", 1.8, 7.0, -20.0, 4.0, -0.55, 16),
             ("butterflyfish", 6.0, 15.0, -24.0, 8.0, -1.6, 12),
-            # Seabed stingrays
             ("stingray", 7.0, 18.0, -22.0, 6.0, -3.5, 5),
-            # Offshore mackerel
             ("mackerel", 11.0, 22.0, -24.0, 10.0, -2.0, 10),
-            # Deep moon jellies
             ("moon_jelly", 15.0, 26.0, -22.0, 8.0, -3.0, 6),
         ]
         for sp, x0, x1, z0, z1, dy, count in zones:
@@ -406,7 +696,7 @@ class FisheryGame:
                 spd = rng.uniform(0.28, 0.72) * (1 if rng.random() > 0.5 else -1)
                 f = FishEntity(sp, ax, az, dy + rng.uniform(-0.35, 0.25),
                                rx, rz, spd, rng.uniform(0, math.tau))
-                f.update(0.0, self.bottom_fn)
+                f.update(0.0, 0.0, self.bottom_fn)
                 school.append(f)
         return school
 
@@ -431,11 +721,25 @@ class FisheryGame:
         parts = [f"{r['name']}×{self.cooked[r['id']]}" for r in RECIPES if self.cooked[r["id"]] > 0]
         return " ".join(parts) if parts else "空"
 
-    # -- Weapon & Shooting -----------------------------------------------
-    def cycle_weapon(self, now=0.0):
+    # -- Equipment Switching ---------------------------------------------
+    def cycle_weapon(self, now=0.0, delta=1):
+        if self.fishing.state in ("casting", "waiting", "qte"):
+            self.cancel_fishing(now, silent=True)
         idx = self.unlocked.index(self.weapon)
-        self.weapon = self.unlocked[(idx + 1) % len(self.unlocked)]
-        self.announce(f"切换武器: {WEAPONS[self.weapon]['name']}", now)
+        self.weapon = self.unlocked[(idx + delta) % len(self.unlocked)]
+        if self.weapon != "rod":
+            self.last_gun = self.weapon
+        self.announce(f"切换装备: {WEAPONS[self.weapon]['name']}", now)
+        return self.weapon
+
+    def toggle_rod_gun(self, now=0.0):
+        if self.fishing.state in ("casting", "waiting", "qte"):
+            self.cancel_fishing(now, silent=True)
+        if self.weapon == "rod":
+            self.weapon = self.last_gun
+        else:
+            self.weapon = "rod"
+        self.announce(f"已切至: {WEAPONS[self.weapon]['name']}", now)
         return self.weapon
 
     def buy_ammo(self, now=0.0):
@@ -455,6 +759,8 @@ class FisheryGame:
         spec = WEAPONS[weapon_id]
         if weapon_id in self.unlocked:
             self.weapon = weapon_id
+            if weapon_id != "rod":
+                self.last_gun = weapon_id
             self.announce(f"已装备 {spec['name']}", now)
             return True
         if self.coins < spec["cost"]:
@@ -463,21 +769,163 @@ class FisheryGame:
         self.coins -= spec["cost"]
         self.unlocked.append(weapon_id)
         self.weapon = weapon_id
+        if weapon_id != "rod":
+            self.last_gun = weapon_id
         self.announce(f"解锁并装备 {spec['name']}!", now)
         return True
+
+    # -- Fishing Rod + Dual-Stick QTE Flow -------------------------------
+    def cast_rod(self, camera, sim_time=0.0, now=0.0):
+        """Cast fishing line onto water ahead of the player."""
+        if camera.height < -0.2:
+            self.announce("水下无法甩竿，请上浮到水面或站在栈桥上!", now)
+            return False
+        f = self.fishing
+        if f.state in ("casting", "waiting"):
+            self.cancel_fishing(now)
+            return True
+        if f.state == "qte":
+            return False
+
+        fx, fz = math.sin(camera.yaw), math.cos(camera.yaw)
+        # Search 5..11m ahead for open water
+        target = None
+        for dist in (7.5, 9.5, 5.5, 11.5):
+            tx, tz = camera.x + fx * dist, camera.z + fz * dist
+            if float(self.bottom_fn(tx, tz)) < -0.22:
+                target = (tx, 0.0, tz)
+                break
+        if target is None:
+            self.announce("前方不是海面! 请面向大海抛竿", now)
+            return False
+
+        f.state = "casting"
+        f.timer = 0.0
+        f.wait_duration = self._rng.uniform(1.6, 3.2)
+        f.cast_start = (camera.x, camera.height + 0.2, camera.z)
+        f.cast_target = target
+        f.bob_x, f.bob_y, f.bob_z = f.cast_start
+        self.announce("抛竿入海... 等待鱼儿咬钩", now)
+        return True
+
+    def cancel_fishing(self, now=0.0, silent=False):
+        self.fishing.state = "idle"
+        self.fishing.tension = 0.5
+        self.fishing.progress = 0.0
+        self.fishing.snap_risk = 0.0
+        self.fishing.slack_risk = 0.0
+        if not silent:
+            self.announce("已收竿", now)
+
+    def _pick_species_at(self, x, z):
+        depth = -float(self.bottom_fn(x, z))
+        if depth < 2.2:
+            return self._rng.choice(("silverside", "silverside", "butterflyfish"))
+        if depth < 5.0:
+            return self._rng.choice(("butterflyfish", "mackerel", "stingray"))
+        return self._rng.choice(("mackerel", "stingray", "moon_jelly"))
+
+    def update_fishing_qte(self, axes, dt, sim_time, camera, now=0.0):
+        """Drive dual-stick QTE: Left/Right sticks Y = Left/Right hands (back=pull, forward=slack)."""
+        f = self.fishing
+        if f.state != "qte":
+            return
+        dt = min(max(dt, 0.0), 0.1)
+        # Linux js0: positive Y = pulled BACK (拉杆), negative Y = pushed FORWARD (送杆)
+        ly = float(np.clip(axes[1] / 32767.0, -1.0, 1.0))
+        ry = float(np.clip(axes[3] / 32767.0, -1.0, 1.0))
+        if abs(ly) < 0.14:
+            ly = 0.0
+        if abs(ry) < 0.14:
+            ry = 0.0
+        f.left_hand = ly
+        f.right_hand = ry
+        f.hand_pull = 0.5 * (ly + ry)   # +1 both pull back, -1 both push forward
+
+        # Fish alternates between thrashing surges and tired pauses
+        f.thrash_timer -= dt
+        if f.thrash_timer <= 0.0:
+            f.fish_thrashing = not f.fish_thrashing
+            f.thrash_timer = (self._rng.uniform(1.0, 1.6) if f.fish_thrashing
+                              else self._rng.uniform(1.2, 2.0))
+            if f.fish_thrashing:
+                self._spawn_splash(f.bob_x, 0.08, f.bob_z, count=10, color=(0.88, 0.96, 1.0))
+                self.ripples.append(Ripple(f.bob_x, f.bob_z, sim_time, strength=1.5))
+
+        sp_info = SPECIES_INFO[f.hooked_species]
+        fish_force = (sp_info["strength"] * 1.15 if f.fish_thrashing else -0.26)
+        # Dual-hand pull adds up to +0.85/s, pushing forward releases -0.95/s
+        hand_force = f.hand_pull * (0.85 if f.hand_pull >= 0 else 0.95)
+        f.tension = float(np.clip(f.tension + (fish_force + hand_force) * dt, 0.0, 1.0))
+
+        # Bobber struggles on water surface and slowly pulls closer as progress increases
+        base_tx, _, base_tz = f.cast_target
+        pull_ratio = 0.12 + 0.65 * f.progress
+        f.bob_x = base_tx + (camera.x - base_tx) * pull_ratio + math.sin(sim_time * 14.0) * (0.35 if f.fish_thrashing else 0.10)
+        f.bob_z = base_tz + (camera.z - base_tz) * pull_ratio + math.cos(sim_time * 11.0) * (0.35 if f.fish_thrashing else 0.10)
+        f.bob_y = -0.06 if f.fish_thrashing else 0.02
+
+        # Safe zone evaluation
+        if f.tension > f.safe_hi:
+            f.snap_risk = min(1.0, f.snap_risk + (0.48 + 0.6 * (f.tension - f.safe_hi)) * dt)
+            f.slack_risk = max(0.0, f.slack_risk - 0.5 * dt)
+            if f.snap_risk >= 1.0:
+                self.cancel_fishing(now, silent=True)
+                self.announce("拉力过猛，鱼线绷断了! (挣扎时双摇杆往前送杆)", now)
+                return
+        elif f.tension < f.safe_lo:
+            f.slack_risk = min(1.0, f.slack_risk + (0.44 + 0.5 * (f.safe_lo - f.tension)) * dt)
+            f.snap_risk = max(0.0, f.snap_risk - 0.5 * dt)
+            if f.slack_risk >= 1.0:
+                self.cancel_fishing(now, silent=True)
+                self.announce("鱼线太松，鱼儿脱钩跑了! (双摇杆往后拉杆收线)", now)
+                return
+        else:
+            # Inside sweet green zone -> reel fish in!
+            f.snap_risk = max(0.0, f.snap_risk - 0.45 * dt)
+            f.slack_risk = max(0.0, f.slack_risk - 0.45 * dt)
+            gain = 0.24 + max(0.0, f.hand_pull) * 0.16
+            f.progress = min(1.0, f.progress + gain * dt)
+
+        if f.progress >= 1.0:
+            # Launch hooked fish high into the air for the How-to-Fish shoot bonus!
+            f.state = "leaping"
+            f.timer = 0.0
+            f.leap_shot = False
+            f.leap_x, f.leap_y, f.leap_z = f.bob_x, 0.25, f.bob_z
+            # Arc gracefully toward a spot 3.2m in front of the player!
+            aim_x = camera.x + math.sin(camera.yaw) * 3.4
+            aim_z = camera.z + math.cos(camera.yaw) * 3.4
+            flight = 2.2
+            f.leap_vx = (aim_x - f.leap_x) / flight
+            f.leap_vz = (aim_z - f.leap_z) / flight
+            f.leap_vy = 5.8
+            self._spawn_splash(f.bob_x, 0.15, f.bob_z, count=18, color=(0.90, 0.98, 1.0))
+            self.ripples.append(Ripple(f.bob_x, f.bob_z, sim_time, strength=2.2))
+            # Auto-ready gun so player can immediately shoot the leaping fish!
+            self.weapon = self.last_gun
+            sp_name = sp_info["name"]
+            self.announce(f"{sp_name} 跃出水面! 快按 B 开枪击落(双倍渔获+25金)!", now)
+
+    # -- Primary Action & Weapon Firing ----------------------------------
+    def primary_action(self, camera, sim_time=0.0, now=0.0):
+        """Context-aware B button: cast when holding rod, fire when holding fish-gun."""
+        if self.weapon == "rod":
+            return self.cast_rod(camera, sim_time, now)
+        return self.fire(camera, now)
 
     def fire(self, camera, now=0.0):
         if self.fire_cooldown > 0.0:
             return False
-        spec = WEAPONS[self.weapon]
+        active_gun = self.last_gun if self.weapon == "rod" else self.weapon
+        spec = WEAPONS[active_gun]
         if self.ammo < spec["ammo_use"]:
             self.announce("弹药不足! 去营地弹药箱或菜单补给", now)
             return False
         self.ammo -= spec["ammo_use"]
-        self.fire_cooldown = 0.24 if self.weapon != "shock" else 0.45
+        self.fire_cooldown = 0.24 if active_gun != "shock" else 0.45
         self.recoil = 1.0
 
-        # Aim vector matches screen center (y = 0.50 * H -> ray_down = +0.1968)
         cy, sy = math.cos(camera.yaw), math.sin(camera.yaw)
         cp, sp = math.cos(camera.pitch), math.sin(camera.pitch)
         rd = 0.1968
@@ -488,7 +936,6 @@ class FisheryGame:
         dlen = math.hypot(dx, dy, dz) or 1.0
         dx, dy, dz = dx / dlen, dy / dlen, dz / dlen
 
-        # Spawn slightly right & below camera like a held barrel
         ox = camera.x + cy * 0.22 + dx * 0.65
         oy = camera.height - 0.14 + dy * 0.65
         oz = camera.z - sy * 0.22 + dz * 0.65
@@ -498,14 +945,12 @@ class FisheryGame:
             jx = self._rng.uniform(-sp_r, sp_r)
             jy = self._rng.uniform(-sp_r * 0.7, sp_r * 0.7)
             jz = self._rng.uniform(-sp_r, sp_r)
-            vx = dx + jx
-            vy = dy + jy
-            vz = dz + jz
+            vx, vy, vz = dx + jx, dy + jy, dz + jz
             vlen = math.hypot(vx, vy, vz) or 1.0
             spd = spec["speed"]
             self.projectiles.append(Projectile(
                 ox, oy, oz, vx / vlen * spd, vy / vlen * spd, vz / vlen * spd,
-                blast=spec["blast"], weapon=self.weapon, crossed_water=(oy < 0),
+                blast=spec["blast"], weapon=active_gun, crossed_water=(oy < 0),
             ))
         return True
 
@@ -526,7 +971,7 @@ class FisheryGame:
                     self.cooked_props.pop(0)
                 self.announce(f"烹饪完成: {rec['name']}! (可交任务或出售)", now)
                 return rec["name"]
-        self.announce("生鱼材料不足，先去海里捕鱼吧!", now)
+        self.announce("生鱼材料不足，先去海边钓鱼/捕鱼吧!", now)
         return None
 
     def deliver_or_sell(self, now=0.0):
@@ -538,7 +983,6 @@ class FisheryGame:
             self.mission_index += 1
             self.announce(f"完成【{m['title']}】! +{m['reward']} 金币!", now)
             return True
-        # Otherwise sell any cooked food or raw fish for coins
         earned = 0
         for rec in RECIPES:
             cnt = self.cooked[rec["id"]]
@@ -555,12 +999,12 @@ class FisheryGame:
                 self.raw_fish[sp] = 0
         if earned > 0:
             self.coins += earned
-            self.announce(f"售出生鱼 +{earned} 金币 (加工后更值钱!)", now)
+            self.announce(f"售出生鱼 +{earned} 金币 (烤炉加工更值钱!)", now)
             return True
         self.announce("没有可交付的料理或渔获", now)
         return False
 
-    # -- Contextual station interaction ----------------------------------
+    # -- Contextual Station Interaction ----------------------------------
     def nearby_station(self, camera):
         cx, cz = camera.x, camera.z
         stations = [
@@ -592,8 +1036,8 @@ class FisheryGame:
             return True
         return False
 
-    # -- Simulation tick -------------------------------------------------
-    def step(self, dt, sim_time, now=0.0):
+    # -- Simulation Tick -------------------------------------------------
+    def step(self, dt, sim_time, now=0.0, player_cam=None, cam_state=None):
         dt = min(max(dt, 0.0), 0.1)
         if self.fire_cooldown > 0:
             self.fire_cooldown = max(0.0, self.fire_cooldown - dt)
@@ -602,18 +1046,84 @@ class FisheryGame:
         if self.banner_text and now > self.banner_until:
             self.banner_text = ""
 
-        # Update 3D fish swimming
-        for f in self.fish:
-            f.update(sim_time, self.bottom_fn)
+        # Swimming/diving scares nearby fish & leaves surface ripples!
+        if player_cam is not None and cam_state is not None:
+            if cam_state.locomotion in ("swim", "dive") and cam_state.speed > 0.45:
+                if sim_time - self._last_swim_ripple > 0.35:
+                    self._last_swim_ripple = sim_time
+                    self.ripples.append(Ripple(player_cam.x, player_cam.z, sim_time, strength=0.9))
+                scared_any = False
+                for fish in self.fish:
+                    if not fish.alive:
+                        continue
+                    dx, dz = fish.x - player_cam.x, fish.z - player_cam.z
+                    if dx * dx + dz * dz < 6.8 * 6.8:
+                        fish.scare(dx, dz, duration=2.8)
+                        scared_any = True
+                if scared_any and now - self._last_scare_msg > 4.5 and self.fishing.state == "idle":
+                    self._last_scare_msg = now
+                    self.announce("游泳水声惊走了周围的鱼群!", now)
 
-        # Update projectiles & check segment-vs-sphere hits against fish
+        # Update fishing rod state machine (casting -> waiting -> qte / leaping)
+        f = self.fishing
+        if f.state == "casting":
+            f.timer += dt
+            u = min(1.0, f.timer / 0.48)
+            sx, sy, sz = f.cast_start
+            tx, ty, tz = f.cast_target
+            f.bob_x = sx + (tx - sx) * u
+            f.bob_z = sz + (tz - sz) * u
+            f.bob_y = sy * (1.0 - u) + ty * u + 2.6 * u * (1.0 - u)
+            if u >= 1.0:
+                f.state = "waiting"
+                f.timer = 0.0
+                f.bob_y = 0.02
+                self._spawn_splash(tx, 0.08, tz, count=8, color=(0.86, 0.96, 1.0))
+                self.ripples.append(Ripple(tx, tz, sim_time, strength=1.1))
+        elif f.state == "waiting":
+            f.timer += dt
+            f.bob_y = 0.03 + 0.035 * math.sin(sim_time * 4.5)
+            if f.timer >= f.wait_duration:
+                f.state = "qte"
+                f.timer = 0.0
+                f.hooked_species = self._pick_species_at(f.bob_x, f.bob_z)
+                f.tension = 0.50
+                f.progress = 0.0
+                f.snap_risk = 0.0
+                f.slack_risk = 0.0
+                f.fish_thrashing = True
+                f.thrash_timer = 1.1
+                self._spawn_splash(f.bob_x, 0.10, f.bob_z, count=14, color=(0.95, 0.96, 0.85))
+                self.ripples.append(Ripple(f.bob_x, f.bob_z, sim_time, strength=1.8))
+                sp_name = SPECIES_INFO[f.hooked_species]["name"]
+                self.announce(f"{sp_name} 咬钩了! 双摇杆后拉收线 / 前推送杆!", now)
+        elif f.state == "leaping":
+            f.timer += dt
+            f.leap_x += f.leap_vx * dt
+            f.leap_y += f.leap_vy * dt
+            f.leap_z += f.leap_vz * dt
+            f.leap_vy -= 5.2 * dt
+            if f.leap_y <= max(0.0, float(self.bottom_fn(f.leap_x, f.leap_z))) or f.timer > 2.5:
+                if not f.leap_shot:
+                    # Still landed normal 1x catch!
+                    self.raw_fish[f.hooked_species] += 1
+                    self.total_caught += 1
+                    sp_name = SPECIES_INFO[f.hooked_species]["name"]
+                    self.announce(f"成功钓获 {sp_name}! (已入背包)", now)
+                f.state = "idle"
+                self.weapon = "rod"
+
+        # Update 3D fish swimming
+        for fish in self.fish:
+            fish.update(sim_time, dt, self.bottom_fn)
+
+        # Update projectiles & check segment-vs-sphere hits against leaping fish + swimming fish
         alive_proj = []
         for p in self.projectiles:
             p.age += dt
             if p.age >= p.max_age:
                 continue
             ox, oy, oz = p.x, p.y, p.z
-            # Slight gravity above water, hydrodynamic drag underwater
             if oy > 0.0:
                 p.vy -= 4.2 * dt
             else:
@@ -624,11 +1134,25 @@ class FisheryGame:
             p.y += p.vy * dt
             p.z += p.vz * dt
 
-            # Water surface entry splash!
             if not p.crossed_water and oy >= 0.0 and p.y < 0.0:
                 p.crossed_water = True
                 self._spawn_splash(p.x, 0.05, p.z, count=10, color=(0.82, 0.94, 0.98))
                 self.ripples.append(Ripple(p.x, p.z, sim_time, strength=1.2))
+
+            # Check hit against airborne leaping fish (How to Fish double-catch bonus!)
+            if f.state == "leaping" and not f.leap_shot:
+                if self._seg_sphere_hit(ox, oy, oz, p.x, p.y, p.z,
+                                        f.leap_x, f.leap_y, f.leap_z, 1.05 + p.blast):
+                    f.leap_shot = True
+                    f.state = "idle"
+                    self.raw_fish[f.hooked_species] += 2
+                    self.total_caught += 2
+                    self.coins += 25
+                    self._spawn_splash(f.leap_x, f.leap_y, f.leap_z, count=20, color=(1.0, 0.86, 0.32))
+                    sp_name = SPECIES_INFO[f.hooked_species]["name"]
+                    self.announce(f"精准凌空击中 {sp_name}! 双倍渔获 +25 金币!", now)
+                    self.weapon = "rod"
+                    continue
 
             hit_fish = self._check_fish_hit(ox, oy, oz, p.x, p.y, p.z, p.blast, sim_time, now)
             bed = float(self.bottom_fn(p.x, p.z))
@@ -660,6 +1184,14 @@ class FisheryGame:
         self.particles = alive_part[-80:]
         self.ripples = [r for r in self.ripples if 0.0 <= sim_time - r.born < 2.4][-16:]
 
+    @staticmethod
+    def _seg_sphere_hit(x0, y0, z0, x1, y1, z1, sx, sy, sz, rad):
+        dx, dy, dz = x1 - x0, y1 - y0, z1 - z0
+        seg2 = dx * dx + dy * dy + dz * dz
+        t = max(0.0, min(1.0, ((sx - x0) * dx + (sy - y0) * dy + (sz - z0) * dz) / seg2)) if seg2 > 1e-8 else 0.0
+        cx, cy, cz = x0 + t * dx, y0 + t * dy, z0 + t * dz
+        return math.hypot(sx - cx, sy - cy, sz - cz) <= rad
+
     def _spawn_splash(self, x, y, z, count=8, color=(0.85, 0.95, 0.98)):
         for _ in range(count):
             ang = self._rng.uniform(0, math.tau)
@@ -672,20 +1204,12 @@ class FisheryGame:
             ))
 
     def _check_fish_hit(self, x0, y0, z0, x1, y1, z1, blast, sim_time, now):
-        dx, dy, dz = x1 - x0, y1 - y0, z1 - z0
-        seg2 = dx * dx + dy * dy + dz * dz
         caught = []
         for f in self.fish:
             if not f.alive:
                 continue
-            if seg2 > 1e-8:
-                t = max(0.0, min(1.0, ((f.x - x0) * dx + (f.y - y0) * dy + (f.z - z0) * dz) / seg2))
-            else:
-                t = 0.0
-            cx, cy, cz = x0 + t * dx, y0 + t * dy, z0 + t * dz
-            dist = math.hypot(f.x - cx, f.y - cy, f.z - cz)
             hit_r = SPECIES_INFO[f.species]["radius"] + 0.35 + blast
-            if dist <= hit_r:
+            if self._seg_sphere_hit(x0, y0, z0, x1, y1, z1, f.x, f.y, f.z, hit_r):
                 f.alive = False
                 f.respawn_at = sim_time + 12.0
                 self.raw_fish[f.species] += 1
@@ -704,11 +1228,9 @@ class FisheryGame:
 
     # -- 3D Collision Detection (高级项 2) -------------------------------
     def camp_colliders(self):
-        """Return list of (xmin, xmax, ymin, ymax, zmin, zmax) AABB colliders."""
         cx, cz = self.cabin_pos
         gy = float(self.bottom_fn(cx, cz))
         boxes = [
-            # Cabin back, side, and front walls (doorway gap stays passable when door_open!)
             (cx - 2.25, cx - 1.75, gy, gy + 3.0, cz - 2.0, cz + 2.0),
             (cx - 2.2, cx + 2.2, gy, gy + 3.0, cz - 2.05, cz - 1.60),
             (cx - 2.2, cx + 2.2, gy, gy + 3.0, cz + 1.60, cz + 2.05),
@@ -717,14 +1239,18 @@ class FisheryGame:
         ]
         if not self.door_open:
             boxes.append((cx + 1.75, cx + 2.25, gy, gy + 2.5, cz - 0.65, cz + 0.65))
-        # Camp stations
         for (sx, sz), half in ((self.grill_pos, 0.55), (self.crate_pos, 0.60), (self.board_pos, 0.50)):
             sy = float(self.bottom_fn(sx, sz))
             boxes.append((sx - half, sx + half, sy, sy + 2.0, sz - half, sz + half))
+        # Coastal rock & sea stack colliders
+        for rx, rz, rsc, _, var in self.rocks:
+            ry = float(self.bottom_fn(rx, rz))
+            rad = (1.55 if var == 1 else 1.25) * rsc
+            h = (3.4 if var == 1 else 1.5) * rsc
+            boxes.append((rx - rad, rx + rad, ry - 0.5, ry + h, rz - rad, rz + rad))
         return boxes
 
     def resolve_collision(self, old_x, old_z, new_x, new_z, cam_height, scene=None, radius=0.45):
-        """Real-time sliding AABB collision against all 3D scene objects & camp structures."""
         if not self.collision_enabled:
             return new_x, new_z
         boxes = self.camp_colliders()
@@ -737,7 +1263,6 @@ class FisheryGame:
                               float(lo[2]), float(hi[2])))
 
         def blocked(px, pz):
-            # Player body spans roughly [cam_height - 1.5, cam_height + 0.2]
             py_lo, py_hi = cam_height - 1.5, cam_height + 0.25
             for x0, x1, y0, y1, z0, z1 in boxes:
                 if py_hi < y0 or py_lo > y1:
@@ -748,7 +1273,6 @@ class FisheryGame:
 
         if not blocked(new_x, new_z):
             return new_x, new_z
-        # Slide independently along X or Z
         if not blocked(new_x, old_z):
             return new_x, old_z
         if not blocked(old_x, new_z):
@@ -756,26 +1280,26 @@ class FisheryGame:
         return old_x, old_z
 
     # -- Build 3D RenderParts for GPU Renderer ---------------------------
-    def world_parts(self, camera, sim_time, palms_fn, include_viewmodel=True):
-        """Assemble all 3D world props, camp, cabin, palms, fish, bolts & weapon."""
+    def world_parts(self, eye_cam, sim_time, palms_fn, include_viewmodel=True, player_cam=None, swimming=False):
+        """Assemble all 3D world props, camp, forest, rocks, corals, fish, rod & weapon."""
         parts = []
+        p_cam = player_cam if player_cam is not None else eye_cam
 
-        # 1. Architectural Fisherman's Cabin (walls, windows, hinged door, roof)
+        # 1. Architectural Fisherman's Cabin
         cx, cz = self.cabin_pos
         parts.extend(build_cabin_parts(cx, cz, float(self.bottom_fn(cx, cz)), self.door_open))
 
-        # 2. Wooden Pier extending from beach over shallow sea
+        # 2. Wooden Pier
         plank_mat = Material(color=(0.56, 0.40, 0.24), roughness=0.78, texture="grain")
         post_mat = Material(color=(0.36, 0.26, 0.16), roughness=0.85)
         parts.append(RenderPart(_cached("cab_box", lambda: cube(1.0)), plank_mat,
-                                Transform((-2.2, 0.42, self.pier_z), (0, 0, 0), (8.6, 0.16, 2.2)),
-                                tag="pier"))
+                                Transform((-2.2, 0.42, self.pier_z), (0, 0, 0), (8.6, 0.16, 2.2)), tag="pier"))
         for px in (-5.8, -3.2, -0.6, 1.8):
             for pz_off in (-0.95, 0.95):
                 parts.append(RenderPart(_cached("pier_post", lambda: cylinder(0.11, 2.2, 8)), post_mat,
                                         Transform((px, -0.35, self.pier_z + pz_off)), tag="pier"))
 
-        # 3. Camp Grill (drum + legs + glowing coals + grate)
+        # 3. Camp Grill, Counter & Cooked Food
         gx, gz = self.grill_pos
         gy = float(self.bottom_fn(gx, gz))
         parts.append(RenderPart(_cached("grill_drum", lambda: cylinder(0.45, 0.72, 10)),
@@ -784,17 +1308,15 @@ class FisheryGame:
         parts.append(RenderPart(_cached("grill_coal", lambda: cylinder(0.38, 0.08, 10)),
                                 Material(color=(1.0, 0.42, 0.10), roughness=0.5),
                                 Transform((gx, gy + 0.94, gz)), emissive=0.95, tag="grill"))
-        # Cooked food props resting on camp counter next to grill
         parts.append(RenderPart(_cached("cab_box", lambda: cube(1.0)), plank_mat,
-                                Transform((gx, gy + 0.45, gz - 0.95), (0, 0, 0), (1.3, 0.90, 0.65)),
-                                tag="table"))
+                                Transform((gx, gy + 0.45, gz - 0.95), (0, 0, 0), (1.3, 0.90, 0.65)), tag="table"))
         for rec_id, (fx, fy, fz) in self.cooked_props:
             rec = next(r for r in RECIPES if r["id"] == rec_id)
             parts.append(RenderPart(_cached("food_dish", lambda: cylinder(0.14, 0.09, 8)),
                                     Material(color=rec["color"], metallic=0.25, roughness=0.30),
                                     Transform((fx, fy, fz)), tag="food"))
 
-        # 4. Ammo Crate (green crate + brass bands)
+        # 4. Ammo Crate & Mission Board
         ax, az = self.crate_pos
         ay = float(self.bottom_fn(ax, az))
         parts.append(RenderPart(_cached("cab_box", lambda: cube(1.0)),
@@ -802,9 +1324,8 @@ class FisheryGame:
                                 Transform((ax, ay + 0.40, az), (0, 12, 0), (1.05, 0.72, 0.70)), tag="crate"))
         parts.append(RenderPart(_cached("ammo_cyl", lambda: cylinder(0.08, 0.34, 8)),
                                 Material(color=(0.88, 0.72, 0.24), metallic=0.90, roughness=0.20),
-                                Transform((ax + 0.15, ay + 0.92, az), (0, 0, 0)), tag="crate"))
+                                Transform((ax + 0.15, ay + 0.92, az)), tag="crate"))
 
-        # 5. Mission & Shop Board
         bx, bz = self.board_pos
         by = float(self.bottom_fn(bx, bz))
         parts.append(RenderPart(_cached("board_post", lambda: cylinder(0.08, 1.8, 6)), post_mat,
@@ -814,17 +1335,47 @@ class FisheryGame:
         parts.append(RenderPart(_cached("cab_box", lambda: cube(1.0)),
                                 Material(color=(0.86, 0.80, 0.64), roughness=0.60, texture="checker", texture_scale=2.0),
                                 Transform((bx, by + 1.48, bz), (0, 0, 0), (0.14, 0.92, 1.35)), tag="board"))
-        # Lantern on mission board
         parts.append(RenderPart(_cached("lantern", lambda: sphere(0.13, 5, 8)),
                                 Material(color=(1.0, 0.86, 0.42), roughness=0.2),
                                 Transform((bx + 0.18, by + 2.02, bz)), emissive=0.90, tag="board"))
 
-        # 6. 3D Palm Trees on the beach near the camera
+        # 5. Coastal Rocks & Sea Stacks
+        rock_mat = Material(color=(0.46, 0.48, 0.50), roughness=0.88, texture="grain", texture_scale=5.0)
+        for rx, rz, rsc, ryaw, rvar in self.rocks:
+            if (rx - eye_cam.x) ** 2 + (rz - eye_cam.z) ** 2 > 58.0 ** 2:
+                continue
+            ry = float(self.bottom_fn(rx, rz))
+            parts.append(RenderPart(rock_cluster_mesh(rvar), rock_mat,
+                                    Transform((rx, ry - 0.35, rz), (0, ryaw, 0), (rsc, rsc, rsc)), tag="rock"))
+
+        # 6. Inland Tropical Forest (Broadleaf Trees + Pines + Bushes)
+        f_trunk, f_canopy = forest_broadleaf_meshes()
+        p_trunk, p_needles = pine_tree_meshes()
+        bush_m = bush_mesh()
+        bark_mat = Material(color=(0.44, 0.31, 0.20), roughness=0.86, texture="grain", texture_scale=4.0)
+        leaf_mat = Material(color=(0.20, 0.52, 0.24), roughness=0.72)
+        pine_mat = Material(color=(0.15, 0.42, 0.22), roughness=0.76)
+        bush_mat = Material(color=(0.26, 0.58, 0.26), roughness=0.74)
+        for fx, fz, kind, fsc, fyaw in self.forest:
+            if (fx - eye_cam.x) ** 2 + (fz - eye_cam.z) ** 2 > 54.0 ** 2:
+                continue
+            fy = float(self.bottom_fn(fx, fz))
+            tr = Transform((fx, fy - 0.12, fz), (0, fyaw, 0), (fsc, fsc, fsc))
+            if kind == "broadleaf":
+                parts.append(RenderPart(f_trunk, bark_mat, tr, tag="forest"))
+                parts.append(RenderPart(f_canopy, leaf_mat, tr, tag="forest"))
+            elif kind == "pine":
+                parts.append(RenderPart(p_trunk, bark_mat, tr, tag="forest"))
+                parts.append(RenderPart(p_needles, pine_mat, tr, tag="forest"))
+            else:
+                parts.append(RenderPart(bush_m, bush_mat, tr, tag="forest", cast_shadow=False))
+
+        # 7. Coastal Palm Trees
         trunk_m, crown_m = palm_tree_meshes()
         trunk_mat = Material(color=(0.56, 0.40, 0.26), roughness=0.82, texture="grain", texture_scale=4.0)
         crown_mat = Material(color=(0.24, 0.56, 0.28), roughness=0.68)
-        for px, pz, size in palms_fn(camera.x, camera.z, 46):
-            if math.hypot(px - cx, pz - cz) < 4.5:
+        for px, pz, size in palms_fn(eye_cam.x, eye_cam.z, 46):
+            if math.hypot(px - cx, pz - cz) < 4.8:
                 continue
             py = float(self.bottom_fn(px, pz))
             sc = size / 11.5
@@ -833,29 +1384,51 @@ class FisheryGame:
             parts.append(RenderPart(trunk_m, trunk_mat, tr, tag="palm"))
             parts.append(RenderPart(crown_m, crown_mat, tr, tag="palm"))
 
-        # 7. 3D Swimming Fish Schools
-        for f in self.fish:
-            if not f.alive:
+        # 8. Underwater Coral Reefs
+        for rx, rz, rvar, rsc, ryaw, rcol in self.corals:
+            if (rx - eye_cam.x) ** 2 + (rz - eye_cam.z) ** 2 > 34.0 ** 2:
                 continue
-            if (f.x - camera.x) ** 2 + (f.z - camera.z) ** 2 > 34.0 ** 2:
-                continue
-            info = SPECIES_INFO[f.species]
-            wag = math.sin(sim_time * 7.5 + f.phase) * 8.0
-            mat = Material(
-                color=info["color"],
-                metallic=info["metallic"],
-                roughness=info["roughness"],
-                texture="stripes" if f.species in ("butterflyfish", "mackerel") else "plain",
-                texture_scale=4.0,
-            )
-            em = 0.42 if f.species == "moon_jelly" else 0.0
+            ry = float(self.bottom_fn(rx, rz))
             parts.append(RenderPart(
-                fish_mesh(f.species), mat,
-                Transform((f.x, f.y, f.z), (0.0, math.degrees(f.yaw) + wag, 0.0)),
-                emissive=em, tag="fish", cast_shadow=(f.y > -2.5),
+                coral_mesh(rvar), Material(color=rcol, roughness=0.62),
+                Transform((rx, ry - 0.05, rz), (0, ryaw, 0), (rsc, rsc, rsc)),
+                emissive=0.10, tag="coral", cast_shadow=False,
             ))
 
-        # 8. Active Projectiles & Splash/Bubble Particles
+        # 9. 3D Swimming Fish Schools
+        for fish in self.fish:
+            if not fish.alive:
+                continue
+            if (fish.x - eye_cam.x) ** 2 + (fish.z - eye_cam.z) ** 2 > 34.0 ** 2:
+                continue
+            info = SPECIES_INFO[fish.species]
+            wag_rate = 16.0 if fish.flee_timer > 0 else 7.5
+            wag = math.sin(sim_time * wag_rate + fish.phase) * (15.0 if fish.flee_timer > 0 else 8.0)
+            mat = Material(
+                color=info["color"], metallic=info["metallic"], roughness=info["roughness"],
+                texture="stripes" if fish.species in ("butterflyfish", "mackerel") else "plain",
+                texture_scale=4.0,
+            )
+            em = 0.42 if fish.species == "moon_jelly" else 0.0
+            parts.append(RenderPart(
+                fish_mesh(fish.species), mat,
+                Transform((fish.x, fish.y, fish.z), (0.0, math.degrees(fish.yaw) + wag, 0.0)),
+                emissive=em, tag="fish", cast_shadow=(fish.y > -2.5),
+            ))
+
+        # 10. Airborne Leaping Fish (How to Fish shoot-bonus target!)
+        f = self.fishing
+        if f.state == "leaping" and not f.leap_shot:
+            info = SPECIES_INFO[f.hooked_species]
+            spin = f.timer * 320.0
+            parts.append(RenderPart(
+                fish_mesh(f.hooked_species),
+                Material(color=info["color"], metallic=0.6, roughness=0.2),
+                Transform((f.leap_x, f.leap_y, f.leap_z), (spin * 0.4, spin, 0.0), (1.45, 1.45, 1.45)),
+                emissive=0.45, tag="leaping_fish", cast_shadow=True,
+            ))
+
+        # 11. Active Projectiles & Splash/Bubble Particles
         bolt_m = _cached("proj_bolt", lambda: _transform_mesh(cylinder(0.032, 0.55, 6), rot=(90, 0, 0)))
         for p in self.projectiles:
             pyaw = math.degrees(math.atan2(p.vx, p.vz))
@@ -877,20 +1450,64 @@ class FisheryGame:
                 emissive=0.35, tag="particle", cast_shadow=False,
             ))
 
-        # 9. First-person low-poly Weapon Viewmodel (bottom-right of view!)
-        if include_viewmodel and self.enabled:
-            cy, sy = math.cos(camera.yaw), math.sin(camera.yaw)
-            cp, sp = math.cos(camera.pitch), math.sin(camera.pitch)
-            # Basis vectors: right, up, forward (matching camera projection!)
-            right = np.array([cy, 0.0, -sy], np.float32)
-            fwd = np.array([sy * cp, sp, cy * cp], np.float32)
-            up = np.array([-sy * sp, cp, -cy * sp], np.float32)
+        # 12. Held Tool: Bending 3D Fishing Rod (+ Line & Bobber) OR First-Person Fish-Gun!
+        cy, sy = math.cos(p_cam.yaw), math.sin(p_cam.yaw)
+        cp, sp = math.cos(p_cam.pitch), math.sin(p_cam.pitch)
+        right = np.array([cy, 0.0, -sy], np.float32)
+        fwd = np.array([sy * cp, sp, cy * cp], np.float32)
+        up = np.array([-sy * sp, cp, -cy * sp], np.float32)
+
+        show_rod = (self.weapon == "rod" or f.state in ("casting", "waiting", "qte")) and (not swimming or f.state != "idle")
+        if show_rod and self.enabled:
+            if include_viewmodel:
+                rod_origin = (np.array([eye_cam.x, eye_cam.height, eye_cam.z], np.float32)
+                              + right * 0.32 + up * (-0.34 + math.sin(sim_time * 2.5) * 0.01) + fwd * 0.52)
+            else:
+                # Held in character's hands in 3rd-person!
+                h_fwd = np.array([sy, 0.0, cy], np.float32)
+                rod_origin = np.array([p_cam.x, p_cam.height - 0.35, p_cam.z], np.float32) + right * 0.20 + h_fwd * 0.42
+                fwd = h_fwd
+                up = np.array([0.0, 1.0, 0.0], np.float32)
+
+            cast_ang = 0.25
+            bend = 0.05
+            if f.state == "casting":
+                # Whip back then snap forward
+                u = min(1.0, f.timer / 0.48)
+                cast_ang = 1.05 - 1.25 * u
+                bend = 0.30 * math.sin(u * math.pi)
+            elif f.state == "waiting":
+                cast_ang = 0.18 + 0.04 * math.sin(sim_time * 3.0)
+                bend = 0.14
+            elif f.state == "qte":
+                # Pulling sticks back raises rod & bends tip strongly!
+                cast_ang = 0.28 + 0.38 * f.hand_pull
+                bend = 0.22 + 0.78 * f.tension
+
+            rod_parts, tip_pos = build_fishing_rod_parts(rod_origin, right, up, fwd, bend=bend, cast_pitch=cast_ang)
+            parts.extend(rod_parts)
+
+            if f.state in ("casting", "waiting", "qte"):
+                bob_p = np.array([f.bob_x, f.bob_y, f.bob_z], np.float32)
+                parts.extend(build_fishing_line_parts(tip_pos, bob_p, tension=f.tension if f.state == "qte" else 0.25))
+                # Red-and-white 3D floating bobber!
+                parts.append(RenderPart(
+                    _cached("bob_top", lambda: sphere(0.11, rings=5, segments=8)),
+                    Material(color=(0.95, 0.20, 0.18), roughness=0.25),
+                    Transform((f.bob_x, f.bob_y + 0.05, f.bob_z)), emissive=0.35, tag="bobber", cast_shadow=False,
+                ))
+                parts.append(RenderPart(
+                    _cached("bob_bot", lambda: sphere(0.10, rings=5, segments=8)),
+                    Material(color=(0.96, 0.96, 0.94), roughness=0.30),
+                    Transform((f.bob_x, f.bob_y - 0.04, f.bob_z)), emissive=0.15, tag="bobber", cast_shadow=False,
+                ))
+        elif include_viewmodel and self.enabled and self.weapon != "rod":
             recoil_back = self.recoil * 0.14
             bob_y = math.sin(sim_time * 3.0) * 0.012
-            origin = (np.array([camera.x, camera.height, camera.z], np.float32)
+            origin = (np.array([eye_cam.x, eye_cam.height, eye_cam.z], np.float32)
                       + right * 0.30 + up * (-0.30 + bob_y) + fwd * (0.68 - recoil_back))
-            pitch_deg = -math.degrees(camera.pitch) - self.recoil * 8.0
-            yaw_deg = math.degrees(camera.yaw)
+            pitch_deg = -math.degrees(eye_cam.pitch) - self.recoil * 8.0
+            yaw_deg = math.degrees(eye_cam.yaw)
             for wm, wmat in weapon_parts(self.weapon):
                 parts.append(RenderPart(
                     wm, wmat,

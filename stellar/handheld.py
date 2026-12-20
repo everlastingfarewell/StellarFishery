@@ -727,7 +727,7 @@ def _run_fb(frames, initial_height, fcntl, mmap, App, BUTTONS, Pad):
                                 app.placement_cancel()
                             continue
                         if not overlay_open and name == "b":
-                            app.fire_weapon()
+                            app.primary_action(now - start)
                             continue
                         if not overlay_open and name == "x":
                             app.interact_or_switch()
@@ -745,6 +745,9 @@ def _run_fb(frames, initial_height, fcntl, mmap, App, BUTTONS, Pad):
                         direction = pad.navigation(now)
                         if direction:
                             app.handle_action(direction, now)
+                    elif app.game.fishing.state == "qte":
+                        app.game.update_fishing_qte(pad.camera_axes(), dt, now - start,
+                                                    app.ocean.camera, now)
                     else:
                         app.move_camera_with_collision(pad.camera_axes(), dt, pad.height())
 
@@ -854,7 +857,7 @@ def window(height=0.8):
             app.handle_action("a", now)
             return
         if key == "j":
-            app.fire_weapon()
+            app.primary_action(time.monotonic() - start)
             return
         if key == "k":
             app.interact_or_switch()

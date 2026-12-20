@@ -15,7 +15,8 @@ import numpy as np
 from PIL import Image
 
 from . import objio, overlay
-from .game import RECIPES, WEAPONS, FisheryGame
+from .character import SmoothCameraState
+from .game import RECIPES, SPECIES_INFO, WEAPONS, FisheryGame
 from .handheld import Ocean, bottom_height
 from .keyboard import Browser, Choice, Keyboard
 from .menu import Item, Menu, Page
@@ -147,7 +148,9 @@ class App:
         self.ocean.scene = self.scene
         self.moving_ocean.scene = self.scene
         self.game = FisheryGame(bottom_height)
+        self.cam_state = SmoothCameraState()
         self.gpu_renderer = None        # optional GpuWorldRenderer for WebRTC Route B
+        self._prev_cam_xz = (self.ocean.camera.x, self.ocean.camera.z)
         self.recorder = Recorder()
         self.keyboard = Keyboard()
         self.keypad = Keyboard()
@@ -377,14 +380,33 @@ class App:
         cam.constrain()
         self.note("已潜入水下鱼群区")
 
+    def primary_action(self, sim_time=0.0):
+        if self.game.enabled:
+            self.game.primary_action(self.ocean.camera, sim_time, self._now or time.monotonic())
+
     def fire_weapon(self):
         if self.game.enabled:
             self.game.fire(self.ocean.camera, self._now or time.monotonic())
 
     def interact_or_switch(self):
         now = self._now or time.monotonic()
+        if self.game.fishing.state == "qte":
+            self.game.cancel_fishing(now)
+            return
         if not self.game.interact_nearby(self.ocean.camera, now):
-            self.game.cycle_weapon(now)
+            self.game.toggle_rod_gun(now)
+
+    def cycle_equipment(self, delta=1):
+        self.game.cycle_weapon(self._now or time.monotonic(), delta=delta)
+
+    def adjust_zoom(self, delta):
+        if self.ocean.third_person:
+            self.cam_state.boom_distance = float(
+                np.clip(self.cam_state.boom_distance - delta * 0.6, 2.0, 7.0)
+            )
+            self.note(f"视角距离: {self.cam_state.boom_distance:.1f}m")
+        else:
+            self.dolly(delta * 1.0)
 
     def choose_recipe_cook(self):
         options = [
@@ -397,9 +419,11 @@ class App:
         if not self.game.enabled:
             return ""
         wname = WEAPONS[self.game.weapon]["name"]
+        loc_map = {"walk": "步行", "swim": "游泳", "dive": "潜水"}
+        loc = loc_map.get(self.cam_state.locomotion, "步行")
         raw_cnt = sum(self.game.raw_fish.values())
         cook_cnt = sum(self.game.cooked.values())
-        line1 = f"{wname} 弹:{self.game.ammo}  金:{self.game.coins}  生鱼:{raw_cnt}  料理:{cook_cnt}"
+        line1 = f"[{loc}] {wname} 弹:{self.game.ammo}  金:{self.game.coins}  鱼:{raw_cnt}  菜:{cook_cnt}"
         line2 = self.game.mission_summary()
         return f"{line1}\n{line2}"
 
@@ -786,8 +810,16 @@ class App:
         """Compose one display frame: water + objects + game + overlay."""
         self._now = time.monotonic()
         self.menu.tick(self._now)
+
+        # Update smooth camera & walk/swim/dive locomotion state
+        cam = self.ocean.camera
+        move_dist = math.hypot(cam.x - self._prev_cam_xz[0], cam.z - self._prev_cam_xz[1])
+        self._prev_cam_xz = (cam.x, cam.z)
+        self.cam_state.update(cam, self.ocean.third_person, dt if dt > 0 else 0.033,
+                              bottom_height, move_dist)
+
         if dt > 0.0 and self.game.enabled:
-            self.game.step(dt, seconds, self._now)
+            self.game.step(dt, seconds, self._now, player_cam=cam, cam_state=self.cam_state)
 
         # Surface contextual game message or station prompt when no menu toast is pinned
         if not self.menu.open and self.placing is None:
@@ -808,6 +840,7 @@ class App:
                 third_person=self.ocean.third_person,
                 highlight_selected=(self.menu.open or self.placing is not None),
                 show_light=(self.menu.open and self.menu.current_page.title == "光照"),
+                cam_state=self.cam_state,
             )
             self.recorder.capture(image.resize((320, 240), Image.Resampling.BILINEAR), self._now)
         else:
@@ -827,9 +860,16 @@ class App:
             image = overlay.apply(image, overlay.draw(
                 self.menu, *self.display_size, self.hud_text(),
                 game_hud=self.game_hud_text() if show_game_hud else "",
-                crosshair=(self.game.enabled and not self.ocean.third_person
+                crosshair=(self.game.enabled and self.game.weapon != "rod"
+                           and self.game.fishing.state != "qte"
+                           and not self.ocean.third_person
                            and self.placing is None and not self.has_overlay()
                            and self.gpu_renderer is not None),
+            ))
+        if self.game.enabled and self.game.fishing.state == "qte" and not self.has_overlay():
+            sp_name = SPECIES_INFO[self.game.fishing.hooked_species]["name"]
+            image = overlay.apply(image, overlay.draw_fishing_qte(
+                self.game.fishing, sp_name, *self.display_size
             ))
         if self.keyboard.active:
             image = overlay.apply(image, overlay.draw_keyboard(self.keyboard, *self.display_size))
@@ -1067,13 +1107,15 @@ def build_menu(app: App):
     ])
 
     fishery = Page("渔场", [
+        item("抛竿/收竿钓鱼", run=lambda: (setattr(app.menu, "open", False), app.game.cast_rod(app.ocean.camera, 0.0, app._now or time.monotonic())),
+             text=lambda: app.game.fishing.state),
         item("交付任务/卖鱼", run=lambda: app.game.deliver_or_sell(app._now or time.monotonic()),
              text=lambda: f"{app.game.coins}金"),
         item("营地加工烹饪", run=app.choose_recipe_cook,
              text=lambda: f"生鱼{sum(app.game.raw_fish.values())}"),
         item("补充弹药 (+12)", run=lambda: app.game.buy_ammo(app._now or time.monotonic()),
              text=lambda: f"弹:{app.game.ammo}"),
-        item("切换武器", run=lambda: app.game.cycle_weapon(app._now or time.monotonic()),
+        item("切换装备(竿/枪)", run=lambda: app.game.cycle_weapon(app._now or time.monotonic()),
              text=lambda: WEAPONS[app.game.weapon]["name"]),
         item("解锁 散弹鱼枪", run=lambda: app.game.unlock_weapon("scatter", app._now or time.monotonic()),
              text=lambda: "已拥有" if "scatter" in app.game.unlocked else "80金"),

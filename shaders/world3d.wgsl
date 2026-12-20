@@ -223,14 +223,24 @@ fn mesh_fs(in: MeshOut) -> @location(0) vec4<f32> {
     var roughness = clamp(obj.pbr_tex.y, 0.05, 1.0);
 
     if (obj.flags.y > 0.5) {
-        // Coastal Terrain (sand beach + wet shoreline + underwater seabed + caustics!)
+        // Coastal Terrain Biomes: seabed -> wet tide -> golden beach -> coastal grass -> forest floor!
+        let n_large = value_noise(in.wpos.xz * 0.16);
         let grain = 0.91 + 0.12 * value_noise(in.wpos.xz * 2.4) + 0.04 * sin(in.wpos.x * 1.9 + in.wpos.z * 0.8);
         let wet = smoothstep(0.0, 0.55, in.wpos.y);
+        let grass_t = smoothstep(1.35, 2.55, in.wpos.y + (n_large - 0.5) * 0.85);
+        let forest_t = smoothstep(2.95, 3.85, in.wpos.y + (n_large - 0.5) * 0.65);
+
         let dry_sand = vec3<f32>(0.88, 0.80, 0.62);
         let wet_sand = vec3<f32>(0.64, 0.58, 0.44);
+        let coast_grass = vec3<f32>(0.34, 0.58, 0.28);
+        let forest_moss = vec3<f32>(0.22, 0.40, 0.20);
         let bed_sand = vec3<f32>(0.48, 0.62, 0.50);
-        albedo = select(bed_sand, mix(wet_sand, dry_sand, wet), in.wpos.y >= 0.0) * grain;
-        roughness = select(0.75, mix(0.32, 0.88, wet), in.wpos.y >= 0.0);
+
+        var land_col = mix(wet_sand, dry_sand, wet);
+        land_col = mix(land_col, coast_grass, grass_t);
+        land_col = mix(land_col, forest_moss, forest_t);
+        albedo = select(bed_sand, land_col, in.wpos.y >= 0.0) * grain;
+        roughness = select(0.75, mix(0.32, 0.90, max(wet, grass_t)), in.wpos.y >= 0.0);
         metallic = 0.0;
     } else {
         albedo = procedural_albedo(albedo, in.uv, obj.pbr_tex.z, obj.pbr_tex.w);

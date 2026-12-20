@@ -256,6 +256,85 @@ def draw_browser(browser, width, height):
     return image
 
 
+def draw_fishing_qte(fishing, species_name, width, height):
+    """Draw the top-center dual-stick tension bar & reel progress widget during fishing QTE."""
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    painter = ImageDraw.Draw(image)
+    bar_w = min(int(width * 0.56), 580)
+    panel_w = bar_w + 56
+    panel_h = 152
+    x0 = (width - panel_w) // 2
+    y0 = max(64, int(height * 0.11))
+    x1, y1 = x0 + panel_w, y0 + panel_h
+
+    border = (255, 95, 75, 240) if fishing.fish_thrashing else (105, 225, 210, 230)
+    painter.rounded_rectangle((x0, y0, x1, y1), radius=14, fill=(8, 16, 24, 218),
+                              outline=border, width=3)
+
+    title_f = font(max(16, height // 40))
+    sub_f = font(max(13, height // 54))
+
+    if fishing.tension > fishing.safe_hi:
+        status = f"【{species_name}】太用力! 双摇杆往前送杆!"
+        s_col = (255, 110, 90, 255)
+    elif fishing.tension < fishing.safe_lo:
+        status = f"【{species_name}】太松了! 双摇杆往后拉杆!"
+        s_col = (255, 195, 85, 255)
+    elif fishing.fish_thrashing:
+        status = f"【{species_name}】猛烈挣扎中! 稳住/轻微送杆!"
+        s_col = (255, 150, 90, 255)
+    else:
+        status = f"【{species_name}】体力下降! 双摇杆往后拉杆收线!"
+        s_col = (125, 245, 185, 255)
+
+    painter.text((x0 + 24, y0 + 12), status, font=title_f, fill=s_col)
+
+    # Tension bar [0..1] with orange slack zone, green sweet zone, red snap zone
+    bx0, by0 = x0 + 28, y0 + 50
+    bx1, by1 = bx0 + bar_w, by0 + 26
+    lo_x = bx0 + int(bar_w * fishing.safe_lo)
+    hi_x = bx0 + int(bar_w * fishing.safe_hi)
+    painter.rounded_rectangle((bx0, by0, bx1, by1), radius=8, fill=(32, 42, 52, 230))
+    painter.rectangle((bx0 + 2, by0 + 2, lo_x, by1 - 2), fill=(165, 105, 32, 210))
+    painter.rectangle((lo_x, by0 + 2, hi_x, by1 - 2), fill=(36, 155, 95, 225))
+    painter.rectangle((hi_x, by0 + 2, bx1 - 2, by1 - 2), fill=(185, 48, 42, 220))
+    painter.rounded_rectangle((bx0, by0, bx1, by1), radius=8, outline=(210, 230, 235, 200), width=2)
+
+    # Sliding tension needle
+    tx = bx0 + int(bar_w * max(0.0, min(1.0, fishing.tension)))
+    painter.rounded_rectangle((tx - 5, by0 - 5, tx + 5, by1 + 5), radius=3,
+                              fill=(255, 248, 210, 255), outline=(20, 28, 36, 255), width=2)
+
+    # Reel progress bar
+    py0, py1 = by1 + 14, by1 + 30
+    painter.rounded_rectangle((bx0, py0, bx1, py1), radius=6, fill=(24, 36, 46, 230),
+                              outline=(120, 190, 205, 180), width=1)
+    fill_w = max(0, int((bar_w - 4) * max(0.0, min(1.0, fishing.progress))))
+    if fill_w > 0:
+        painter.rounded_rectangle((bx0 + 2, py0 + 2, bx0 + 2 + fill_w, py1 - 2),
+                                  radius=5, fill=(95, 225, 245, 240))
+    painter.text((bx1 - 95, py0 - 2), f"收线 {int(fishing.progress * 100)}%",
+                 font=sub_f, fill=(245, 250, 255, 255))
+
+    # Left / Right hand live indicator + controls hint
+    def hand_str(val):
+        if val > 0.2:
+            return "后拉"
+        if val < -0.2:
+            return "前送"
+        return "保持"
+
+    risk_txt = ""
+    if fishing.snap_risk > 0.08:
+        risk_txt = f"  断线风险:{int(fishing.snap_risk * 100)}%"
+    elif fishing.slack_risk > 0.08:
+        risk_txt = f"  脱钩风险:{int(fishing.slack_risk * 100)}%"
+
+    hint = f"左手:{hand_str(fishing.left_hand)}  右手:{hand_str(fishing.right_hand)}  |  后拉=拉杆  前推=送杆  X=放弃{risk_txt}"
+    painter.text((x0 + 24, y1 - 30), hint, font=sub_f, fill=(195, 225, 230, 255))
+    return image
+
+
 def draw_choice(choice, width, height):
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     painter = ImageDraw.Draw(image)
