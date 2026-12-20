@@ -105,15 +105,17 @@ class GameAndCollisionTests(unittest.TestCase):
         cs = SmoothCameraState()
         # Walk onshore -> locomotion == "walk"
         cam_land = Camera(x=-10.0, z=-10.0, height=3.0, max_height=4.0)
-        cs.update(cam_land, third_person=True, dt=0.2, bottom_fn=bottom_height, move_dist=0.8)
+        cs.update(cam_land, third_person=True, dt=0.2, bottom_fn=bottom_height, move_dx=0.0, move_dz=0.8)
         self.assertEqual(cs.locomotion, "walk")
         self.assertGreater(cs.boom_blend, 0.5)
         self.assertGreater(len(build_character_parts(cam_land, cs, 1.0)), 10)
 
-        # Enter deep water -> automatic swim!
-        cam_sea = Camera(x=6.0, z=-10.0, height=0.8)
-        cs.update(cam_sea, third_person=True, dt=0.2, bottom_fn=bottom_height, move_dist=1.0)
+        # Enter deep water -> automatic swim & swimmer turns smoothly toward swim direction!
+        cam_sea = Camera(x=6.0, z=-10.0, yaw=0.0, height=0.8)
+        for _ in range(10):
+            cs.update(cam_sea, third_person=True, dt=0.05, bottom_fn=bottom_height, move_dx=0.4, move_dz=0.0)
         self.assertEqual(cs.locomotion, "swim")
+        self.assertGreater(cs.facing_yaw, 1.2)  # turned right toward +X (~pi/2)
 
         # Place a fish within 3m of swimmer -> swimming scares it!
         f = game.fish[0]

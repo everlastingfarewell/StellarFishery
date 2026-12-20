@@ -123,7 +123,7 @@ class RemotePad:
         candidates = (("rx", "ry"), ("lz", "rz"))
         best = max(candidates, key=lambda pair: self.activity.get(pair[0], 0)
                    + self.activity.get(pair[1], 0))
-        if max(self.activity.get(best[0], 0), self.activity.get(best[1], 0)) > 60:
+        if max(self.activity.get(best[0], 0), self.activity.get(best[1], 0)) > 25:
             self.right_pair = best
         return self.right_pair
 

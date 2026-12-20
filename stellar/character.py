@@ -78,14 +78,18 @@ class SmoothCameraState:
     walk_phase: float = 0.0
     speed: float = 0.0
     facing_yaw: float = 0.0
+    turn_rate: float = 0.0
+    boom_yaw: float = 0.0
     eye_x: float = 0.0
     eye_y: float = 1.6
     eye_z: float = -12.0
     eye_pitch: float = 0.0
     initialized: bool = False
 
-    def update(self, player_cam, third_person, dt, bottom_fn, move_dist):
+    def update(self, player_cam, third_person, dt, bottom_fn, move_dx, move_dz,
+               aim_lock=False):
         dt = min(max(dt, 0.0), 0.1)
+        move_dist = math.hypot(move_dx, move_dz)
         speed = move_dist / max(dt, 1e-4)
         self.speed = self.speed + (speed - self.speed) * min(1.0, dt * 12.0)
 
@@ -106,13 +110,28 @@ class SmoothCameraState:
             rate = 9.0 if self.locomotion == "walk" else 7.0
             self.walk_phase = (self.walk_phase + dt * rate) % math.tau
         else:
-            # Idle gentle breathing / water treading
             if self.locomotion in ("swim", "dive"):
                 self.walk_phase = (self.walk_phase + dt * 2.8) % math.tau
 
-        # Smoothly align character facing with yaw
-        diff = (player_cam.yaw - self.facing_yaw + math.pi) % math.tau - math.pi
-        self.facing_yaw += diff * min(1.0, dt * 11.0)
+        # Character body turns smoothly toward actual 360-degree movement direction
+        # when walking/swimming in 3rd person (or faces camera yaw when fishing/aiming)!
+        if third_person and not aim_lock and move_dist > 0.005:
+            target_yaw = math.atan2(move_dx, move_dz)
+        else:
+            target_yaw = player_cam.yaw
+
+        if not self.initialized:
+            self.facing_yaw = target_yaw
+            self.boom_yaw = player_cam.yaw
+            self.turn_rate = 0.0
+        else:
+            diff = (target_yaw - self.facing_yaw + math.pi) % math.tau - math.pi
+            turn_step = diff * min(1.0, dt * 12.0)
+            self.facing_yaw = (self.facing_yaw + turn_step + math.pi) % math.tau - math.pi
+            self.turn_rate = float(np.clip(diff, -1.5, 1.5))
+
+            b_diff = (player_cam.yaw - self.boom_yaw + math.pi) % math.tau - math.pi
+            self.boom_yaw = (self.boom_yaw + b_diff * (1.0 - math.exp(-15.0 * dt)) + math.pi) % math.tau - math.pi
 
         # Smooth exponential transition between 1st-person and 3rd-person!
         target_boom = 1.0 if third_person else 0.0
@@ -120,20 +139,17 @@ class SmoothCameraState:
         if abs(self.boom_blend - target_boom) < 0.002:
             self.boom_blend = target_boom
 
-        # Compute desired eye camera position with boom offset & terrain safety
-        boom_yaw = player_cam.yaw - player_cam.look_offset * self.boom_blend
-        sy, cy = math.sin(boom_yaw), math.cos(boom_yaw)
+        # Compute desired eye camera position with responsive smoothed boom yaw
+        sy, cy = math.sin(self.boom_yaw), math.cos(self.boom_yaw)
         dist = self.boom_distance * self.boom_blend
         lift = (1.15 - 0.35 * self.swim_blend) * self.boom_blend
         pitch_off = -0.14 * self.boom_blend
 
-        # Subtle walking head-bob in first-person
         bob = math.sin(self.walk_phase * 2.0) * 0.03 * min(1.0, self.speed / 4.0) * (1.0 - self.boom_blend)
 
         tx = player_cam.x - dist * sy
         tz = player_cam.z - dist * cy
         ty = player_cam.height + lift + bob
-        # Keep boom camera above ground
         cam_floor = float(bottom_fn(tx, tz)) + 0.45
         ty = max(ty, cam_floor)
         tp = float(np.clip(player_cam.pitch + pitch_off, -1.2, 1.2))
@@ -142,8 +158,7 @@ class SmoothCameraState:
             self.eye_x, self.eye_y, self.eye_z, self.eye_pitch = tx, ty, tz, tp
             self.initialized = True
         else:
-            # Responsive yet silky smoothing (tighter in 1st person, cinematic in 3rd)
-            k = 1.0 - math.exp(-(24.0 - 11.0 * self.boom_blend) * dt)
+            k = 1.0 - math.exp(-(24.0 - 9.0 * self.boom_blend) * dt)
             self.eye_x += (tx - self.eye_x) * k
             self.eye_y += (ty - self.eye_y) * k
             self.eye_z += (tz - self.eye_z) * k
@@ -189,10 +204,12 @@ def build_character_parts(player_cam, cam_state: SmoothCameraState, sim_time: fl
     body_pitch = 72.0 * swim_t  # tilt forward 72 deg into horizontal swimming!
     if fishing_state == "qte":
         body_pitch -= 12.0 * fishing_tension  # lean back pulling the rod!
+    # Subtle banking roll while turning in water
+    body_roll = -18.0 * cam_state.turn_rate * swim_t
 
     root_mat = Transform(
         (player_cam.x, pelvis_y, player_cam.z),
-        (body_pitch, math.degrees(cam_state.facing_yaw), 0.0),
+        (body_pitch, math.degrees(cam_state.facing_yaw), body_roll),
     ).matrix()
 
     parts = []

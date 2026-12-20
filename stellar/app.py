@@ -813,10 +813,12 @@ class App:
 
         # Update smooth camera & walk/swim/dive locomotion state
         cam = self.ocean.camera
-        move_dist = math.hypot(cam.x - self._prev_cam_xz[0], cam.z - self._prev_cam_xz[1])
+        move_dx = cam.x - self._prev_cam_xz[0]
+        move_dz = cam.z - self._prev_cam_xz[1]
         self._prev_cam_xz = (cam.x, cam.z)
+        aim_lock = self.game.fishing.state in ("casting", "waiting", "qte")
         self.cam_state.update(cam, self.ocean.third_person, dt if dt > 0 else 0.033,
-                              bottom_height, move_dist)
+                              bottom_height, move_dx, move_dz, aim_lock=aim_lock)
 
         if dt > 0.0 and self.game.enabled:
             self.game.step(dt, seconds, self._now, player_cam=cam, cam_state=self.cam_state)
