@@ -20,6 +20,26 @@ import numpy as np
 from .scene import Material, Mesh, Transform, cone, cube, cylinder, frustum, prism, sphere
 
 
+# Shared multi-lobe coastal rock & sea-stack specs (used by BOTH renderer geometry & 3D solid collision!)
+ROCK_LOBE_SPECS = {
+    0: [
+        ((0.00, 0.62,  0.00), (1.58, 1.08, 1.38), 29, False),
+        ((1.08, 0.44, -0.42), (1.08, 0.82, 0.94), 41, False),
+        ((-0.88, 0.36, 0.52), (0.96, 0.66, 0.88), 59, False),
+        ((-0.38, 0.22, -0.95), (0.78, 0.46, 0.70), 173, False),
+        ((0.58, 0.18,  0.88), (0.64, 0.38, 0.60), 191, False),
+    ],
+    1: [
+        ((0.00, 1.85,  0.00), (1.72, 2.75, 1.48), 73, True),
+        ((1.35, 1.05,  0.58), (1.22, 1.65, 1.08), 89, True),
+        ((-1.25, 0.72, -0.58), (1.18, 1.18, 1.04), 103, True),
+        ((0.55, 0.36, -1.32), (1.02, 0.68, 0.92), 127, False),
+        ((-0.95, 0.30, 0.98), (0.88, 0.55, 0.80), 149, False),
+        ((1.75, 0.24, -0.45), (0.72, 0.44, 0.68), 163, False),
+    ],
+}
+
+
 # --------------------------------------------------------------------------
 # Low-poly procedural mesh helpers (all pure primitive compositions)
 # --------------------------------------------------------------------------
@@ -448,10 +468,10 @@ class FishingState:
     bob_z: float = 0.0
     cast_start: tuple = (0.0, 1.5, 0.0)
     cast_target: tuple = (4.0, 0.0, -10.0)
-    # QTE dual-stick tension variables
-    tension: float = 0.50        # 0..1 (safe green zone: 0.28..0.76)
-    safe_lo: float = 0.28
-    safe_hi: float = 0.76
+    # QTE dual-stick / desktop tension variables
+    tension: float = 0.48        # 0..1 (safe green zone: 0.25..0.78)
+    safe_lo: float = 0.25
+    safe_hi: float = 0.78
     progress: float = 0.0        # 0..1 reel completion
     snap_risk: float = 0.0       # 0..1 line break risk (too tight)
     slack_risk: float = 0.0      # 0..1 unhook risk (too loose)
@@ -602,11 +622,11 @@ class FisheryGame:
         self._last_swim_ripple = -10.0
         self._rng = random.Random(2026)
 
-        # Coastal camp coordinates
-        self.cabin_pos = (-15.0, -10.0)
-        self.grill_pos = (-8.8, -9.2)
-        self.crate_pos = (-8.8, -12.6)
-        self.board_pos = (-8.8, -6.2)
+        # Coastal camp coordinates (pushed back onto wide sunlit upper tropical beach!)
+        self.cabin_pos = (-22.0, -10.0)
+        self.grill_pos = (-15.5, -9.2)
+        self.crate_pos = (-15.5, -12.6)
+        self.board_pos = (-15.5, -6.2)
         self.pier_z = -12.0
 
         # Generate deterministic rich world features: rocks/sea stacks, forest & coral reefs
@@ -616,63 +636,72 @@ class FisheryGame:
         self.fish = self._spawn_fish_population()
 
     def _build_rock_sites(self):
-        """Coastal boulders & dramatic sea stacks: (x, z, scale, yaw_deg, variant)."""
+        """Coastal boulders & dramatic sea stacks framing the cove & long pier: (x, z, scale, yaw_deg, variant)."""
         return [
-            # Shoreline & shallow sea stacks framing the fishing cove
-            (5.5, -2.5, 1.15, 25, 1),
-            (11.5, -21.0, 1.35, 110, 1),
-            (-3.8, -22.5, 0.95, 40, 0),
-            (-4.2, 2.5, 1.05, 160, 0),
-            (16.0, -7.0, 1.45, 70, 1),
-            (3.2, -19.0, 0.85, 210, 0),
-            (-11.5, -2.0, 0.90, 95, 0),
-            (-13.0, -21.0, 1.05, 145, 0),
+            # Framing the bay & offshore reef without blocking the 16.5m pier (x=-7.2..+9.6, z=-12)
+            (8.5, -1.5, 1.20, 25, 1),
+            (15.5, -22.0, 1.40, 110, 1),
+            (-5.8, -24.0, 1.05, 40, 0),
+            (-5.2, 3.5, 1.10, 160, 0),
+            (20.5, -6.5, 1.50, 70, 1),
+            (6.8, -21.5, 0.95, 210, 0),
+            (-16.5, -0.5, 0.95, 95, 0),
+            (-18.0, -23.0, 1.10, 145, 0),
         ]
 
     def _build_forest_sites(self):
-        """Inland lush forest (broadleaf trees, pines, bushes): (x, z, kind, scale, yaw_deg)."""
+        """Inland 100% tropical grove pushed well back behind wide beach: (x, z, kind, scale, yaw_deg)."""
         rng = random.Random(909)
         sites = []
         cx, cz = self.cabin_pos
-        for gx in range(-44, -13, 6):
-            for gz in range(-42, 26, 6):
-                x = gx + rng.uniform(-2.0, 2.0)
-                z = gz + rng.uniform(-2.0, 2.0)
-                if math.hypot(x - cx, z - cz) < 5.2:
+        # Push inland jungle far back (x <= -24) so the sandy beach is wide, open & multi-tiered!
+        for gx in range(-62, -23, 6):
+            for gz in range(-48, 30, 6):
+                x = gx + rng.uniform(-2.1, 2.1)
+                z = gz + rng.uniform(-2.1, 2.1)
+                if math.hypot(x - cx, z - cz) < 6.4:
                     continue
-                if float(self.bottom_fn(x, z)) < 1.3:
+                if float(self.bottom_fn(x, z)) < 1.2:
                     continue
                 roll = rng.random()
-                if roll < 0.44:
-                    kind = "broadleaf"
-                    sc = rng.uniform(0.85, 1.28)
-                elif roll < 0.74:
+                if roll < 0.42:
+                    # Tropical coconut palm grove along upper beach & jungle edge
+                    kind = "palm_grove"
+                    sc = rng.uniform(0.90, 1.32)
+                elif roll < 0.68:
+                    # Tropical banana / traveler's palm clump (replaces northern pine!)
                     kind = "pine"
-                    sc = rng.uniform(0.85, 1.35)
+                    sc = rng.uniform(0.88, 1.28)
+                elif roll < 0.86:
+                    # Deep-inland tropical banyan / umbrella canopy tree
+                    kind = "broadleaf"
+                    sc = rng.uniform(0.88, 1.25)
                 else:
+                    # Coastal tropical fern cluster
                     kind = "bush"
-                    sc = rng.uniform(0.85, 1.30)
+                    sc = rng.uniform(0.90, 1.35)
                 sites.append((x, z, kind, sc, rng.uniform(0, 360)))
         return sites
 
     def _build_coral_sites(self):
-        """Underwater colorful coral reef clusters: (x, z, variant, scale, yaw_deg, color)."""
+        """Offshore underwater colorful coral reef clusters (4 sculpted tropical species)."""
         rng = random.Random(515)
         palette = [
-            (0.95, 0.42, 0.56),   # reef pink
-            (0.96, 0.55, 0.24),   # coral orange
-            (0.68, 0.44, 0.92),   # sea violet
-            (0.32, 0.84, 0.68),   # turquoise staghorn
-            (0.94, 0.78, 0.28),   # golden brain coral
+            (0.92, 0.36, 0.48),   # coral rose-crimson
+            (0.95, 0.48, 0.20),   # sunset orange staghorn
+            (0.64, 0.38, 0.88),   # reef amethyst violet
+            (0.24, 0.76, 0.62),   # tropical turquoise plate
+            (0.90, 0.72, 0.24),   # warm golden brain coral
+            (0.86, 0.32, 0.64),   # magenta tube sponge
         ]
         corals = []
-        for _ in range(34):
-            x = rng.uniform(2.5, 24.0)
-            z = rng.uniform(-26.0, 10.0)
-            if float(self.bottom_fn(x, z)) > -0.7:
+        for _ in range(44):
+            x = rng.uniform(8.0, 32.0)
+            z = rng.uniform(-28.0, 12.0)
+            if float(self.bottom_fn(x, z)) > -1.1:
                 continue
             corals.append((
-                x, z, rng.randint(0, 1), rng.uniform(0.8, 1.55),
+                x, z, rng.randint(0, 3), rng.uniform(0.85, 1.55),
                 rng.uniform(0, 360), rng.choice(palette),
             ))
         return corals
@@ -680,12 +709,13 @@ class FisheryGame:
     def _spawn_fish_population(self):
         rng = random.Random(777)
         school = []
+        # Placed cleanly offshore around the long pier tip & coral reefs (never crowding the shoreline!)
         zones = [
-            ("silverside", 1.8, 7.0, -20.0, 4.0, -0.55, 16),
-            ("butterflyfish", 6.0, 15.0, -24.0, 8.0, -1.6, 12),
-            ("stingray", 7.0, 18.0, -22.0, 6.0, -3.5, 5),
-            ("mackerel", 11.0, 22.0, -24.0, 10.0, -2.0, 10),
-            ("moon_jelly", 15.0, 26.0, -22.0, 8.0, -3.0, 6),
+            ("silverside",     7.2, 15.5, -22.0,  6.0, -0.85, 16),
+            ("butterflyfish", 10.5, 22.5, -25.0,  9.0, -1.85, 14),
+            ("stingray",      12.5, 26.0, -24.0,  8.0, -3.60,  5),
+            ("mackerel",      14.5, 30.0, -25.0, 11.0, -2.10, 10),
+            ("moon_jelly",    18.0, 34.0, -24.0, 10.0, -3.10,  6),
         ]
         for sp, x0, x1, z0, z1, dy, count in zones:
             for _ in range(count):
@@ -842,20 +872,29 @@ class FisheryGame:
         f.right_hand = ry
         f.hand_pull = 0.5 * (ly + ry)   # +1 both pull back, -1 both push forward
 
-        # Fish alternates between thrashing surges and tired pauses
+        # Fish alternates between thrashing surges and calm/tired pauses
         f.thrash_timer -= dt
         if f.thrash_timer <= 0.0:
             f.fish_thrashing = not f.fish_thrashing
-            f.thrash_timer = (self._rng.uniform(1.0, 1.6) if f.fish_thrashing
-                              else self._rng.uniform(1.2, 2.0))
+            f.thrash_timer = (self._rng.uniform(1.1, 1.7) if f.fish_thrashing
+                              else self._rng.uniform(1.5, 2.3))
             if f.fish_thrashing:
                 self._spawn_splash(f.bob_x, 0.08, f.bob_z, count=10, color=(0.88, 0.96, 1.0))
                 self.ripples.append(Ripple(f.bob_x, f.bob_z, sim_time, strength=1.5))
 
         sp_info = SPECIES_INFO[f.hooked_species]
-        fish_force = (sp_info["strength"] * 1.15 if f.fish_thrashing else -0.26)
-        # Dual-hand pull adds up to +0.85/s, pushing forward releases -0.95/s
-        hand_force = f.hand_pull * (0.85 if f.hand_pull >= 0 else 0.95)
+        # Smooth, readable pointer dynamics:
+        # - Calm fish slowly relaxes tension (-0.09/s), so idle player never triggers false "too tight"
+        # - Thrashing fish surges moderately (+0.15..+0.24/s) with reel drag-clutch damping near safe_hi
+        #   when the player is not actively pulling, preventing instant passive line-snaps
+        if f.fish_thrashing:
+            fish_force = sp_info["strength"] * 0.36
+            if f.hand_pull <= 0.05 and f.tension > 0.70:
+                fish_force *= max(0.15, (0.86 - f.tension) / 0.16)
+        else:
+            fish_force = -0.09
+        # Controllable player pull (+0.32/s) and slack release (-0.36/s)
+        hand_force = f.hand_pull * (0.32 if f.hand_pull >= 0 else 0.36)
         f.tension = float(np.clip(f.tension + (fish_force + hand_force) * dt, 0.0, 1.0))
 
         # Bobber struggles on water surface and slowly pulls closer as progress increases
@@ -865,26 +904,26 @@ class FisheryGame:
         f.bob_z = base_tz + (camera.z - base_tz) * pull_ratio + math.cos(sim_time * 11.0) * (0.35 if f.fish_thrashing else 0.10)
         f.bob_y = -0.06 if f.fish_thrashing else 0.02
 
-        # Safe zone evaluation
+        # Safe zone evaluation (forgiving reaction window)
         if f.tension > f.safe_hi:
-            f.snap_risk = min(1.0, f.snap_risk + (0.48 + 0.6 * (f.tension - f.safe_hi)) * dt)
-            f.slack_risk = max(0.0, f.slack_risk - 0.5 * dt)
+            f.snap_risk = min(1.0, f.snap_risk + (0.28 + 0.40 * (f.tension - f.safe_hi)) * dt)
+            f.slack_risk = max(0.0, f.slack_risk - 0.55 * dt)
             if f.snap_risk >= 1.0:
                 self.cancel_fishing(now, silent=True)
-                self.announce("拉力过猛，鱼线绷断了! (挣扎时双摇杆往前送杆)", now)
+                self.announce("拉力过猛，鱼线绷断了! (大鱼挣扎时请松手或放线)", now)
                 return
         elif f.tension < f.safe_lo:
-            f.slack_risk = min(1.0, f.slack_risk + (0.44 + 0.5 * (f.safe_lo - f.tension)) * dt)
-            f.snap_risk = max(0.0, f.snap_risk - 0.5 * dt)
+            f.slack_risk = min(1.0, f.slack_risk + (0.25 + 0.35 * (f.safe_lo - f.tension)) * dt)
+            f.snap_risk = max(0.0, f.snap_risk - 0.55 * dt)
             if f.slack_risk >= 1.0:
                 self.cancel_fishing(now, silent=True)
-                self.announce("鱼线太松，鱼儿脱钩跑了! (双摇杆往后拉杆收线)", now)
+                self.announce("鱼线太松，鱼儿脱钩跑了! (请拉杆保持绿区张力)", now)
                 return
         else:
             # Inside sweet green zone -> reel fish in!
-            f.snap_risk = max(0.0, f.snap_risk - 0.45 * dt)
-            f.slack_risk = max(0.0, f.slack_risk - 0.45 * dt)
-            gain = 0.24 + max(0.0, f.hand_pull) * 0.16
+            f.snap_risk = max(0.0, f.snap_risk - 0.55 * dt)
+            f.slack_risk = max(0.0, f.slack_risk - 0.55 * dt)
+            gain = 0.22 + max(0.0, f.hand_pull) * 0.16
             f.progress = min(1.0, f.progress + gain * dt)
 
         if f.progress >= 1.0:
@@ -908,13 +947,13 @@ class FisheryGame:
             self.announce(f"{sp_name} 跃出水面! 快按 B 开枪击落(双倍渔获+25金)!", now)
 
     # -- Primary Action & Weapon Firing ----------------------------------
-    def primary_action(self, camera, sim_time=0.0, now=0.0):
-        """Context-aware B button: cast when holding rod, fire when holding fish-gun."""
+    def primary_action(self, camera, sim_time=0.0, now=0.0, aim_offset=0.1968):
+        """Context-aware primary action: cast when holding rod, fire when holding fish-gun."""
         if self.weapon == "rod":
             return self.cast_rod(camera, sim_time, now)
-        return self.fire(camera, now)
+        return self.fire(camera, now, aim_offset=aim_offset)
 
-    def fire(self, camera, now=0.0):
+    def fire(self, camera, now=0.0, aim_offset=0.1968):
         if self.fire_cooldown > 0.0:
             return False
         active_gun = self.last_gun if self.weapon == "rod" else self.weapon
@@ -928,7 +967,7 @@ class FisheryGame:
 
         cy, sy = math.cos(camera.yaw), math.sin(camera.yaw)
         cp, sp = math.cos(camera.pitch), math.sin(camera.pitch)
-        rd = 0.1968
+        rd = float(aim_offset)
         fwd_h = cp + rd * sp
         dy = sp - rd * cp
         dx = fwd_h * sy
@@ -1087,16 +1126,16 @@ class FisheryGame:
                 f.state = "qte"
                 f.timer = 0.0
                 f.hooked_species = self._pick_species_at(f.bob_x, f.bob_z)
-                f.tension = 0.50
+                f.tension = 0.48
                 f.progress = 0.0
                 f.snap_risk = 0.0
                 f.slack_risk = 0.0
-                f.fish_thrashing = True
-                f.thrash_timer = 1.1
+                f.fish_thrashing = False
+                f.thrash_timer = 1.4
                 self._spawn_splash(f.bob_x, 0.10, f.bob_z, count=14, color=(0.95, 0.96, 0.85))
                 self.ripples.append(Ripple(f.bob_x, f.bob_z, sim_time, strength=1.8))
                 sp_name = SPECIES_INFO[f.hooked_species]["name"]
-                self.announce(f"{sp_name} 咬钩了! 双摇杆后拉收线 / 前推送杆!", now)
+                self.announce(f"{sp_name} 咬钩了! 保持指针在绿区内收线!", now)
         elif f.state == "leaping":
             f.timer += dt
             f.leap_x += f.leap_vx * dt
@@ -1226,33 +1265,127 @@ class FisheryGame:
             return True
         return False
 
-    # -- 3D Collision Detection (高级项 2) -------------------------------
+    # -- 3D Collision Detection (高级项 2: Boxes + Cylinders + Multi-Lobe Rocks + Walkable Tops) --
     def camp_colliders(self):
+        """Return axis-aligned 3D solid boxes for cabin, porch railings, stairs, pier & camp stations."""
         cx, cz = self.cabin_pos
         gy = float(self.bottom_fn(cx, cz))
+        pz = self.pier_z
         boxes = [
-            (cx - 2.25, cx - 1.75, gy, gy + 3.0, cz - 2.0, cz + 2.0),
-            (cx - 2.2, cx + 2.2, gy, gy + 3.0, cz - 2.05, cz - 1.60),
-            (cx - 2.2, cx + 2.2, gy, gy + 3.0, cz + 1.60, cz + 2.05),
-            (cx + 1.75, cx + 2.25, gy, gy + 3.0, cz - 2.0, cz - 0.62),
-            (cx + 1.75, cx + 2.25, gy, gy + 3.0, cz + 0.62, cz + 2.0),
+            # Cabin 4 walls (with front doorway gap cz-0.62 .. cz+0.62)
+            (cx - 2.18, cx - 1.84, gy, gy + 2.85, cz - 1.96, cz + 1.96),
+            (cx - 2.12, cx + 2.12, gy, gy + 2.85, cz - 1.98, cz - 1.68),
+            (cx - 2.12, cx + 2.12, gy, gy + 2.85, cz + 1.68, cz + 1.98),
+            (cx + 1.86, cx + 2.18, gy, gy + 2.85, cz - 1.96, cz - 0.62),
+            (cx + 1.86, cx + 2.18, gy, gy + 2.85, cz + 0.62, cz + 1.96),
+            # Front doorway header lintel & roof ceiling slab
+            (cx + 1.86, cx + 2.18, gy + 2.16, gy + 2.85, cz - 0.64, cz + 0.64),
+            (cx - 2.40, cx + 3.80, gy + 2.74, gy + 4.35, cz - 2.20, cz + 2.20),
+            # Cabin floor & extended veranda porch deck (walkable top at gy + 0.22!)
+            (cx - 2.20, cx + 3.48, gy - 0.12, gy + 0.22, cz - 2.08, cz + 2.08),
+            # 3 front porch wooden stairs (step-up walkable!)
+            (cx + 3.48, cx + 3.84, gy - 0.28, gy + 0.10, cz - 0.74, cz + 0.74),
+            (cx + 3.84, cx + 4.16, gy - 0.46, gy - 0.08, cz - 0.74, cz + 0.74),
+            (cx + 4.16, cx + 4.48, gy - 0.64, gy - 0.26, cz - 0.74, cz + 0.74),
+            # Front & side porch railings (solid waist-high guardrails around veranda!)
+            (cx + 3.22, cx + 3.44, gy + 0.18, gy + 1.12, cz - 2.00, cz - 0.76),
+            (cx + 3.22, cx + 3.44, gy + 0.18, gy + 1.12, cz + 0.76, cz + 2.00),
+            (cx + 2.02, cx + 3.44, gy + 0.18, gy + 1.12, cz - 2.02, cz - 1.82),
+            (cx + 2.02, cx + 3.44, gy + 0.18, gy + 1.12, cz + 1.82, cz + 2.02),
+            # Long 16.5m Wooden Pier deck (walkable top at y=0.58, solid underside ceiling at y=0.34!)
+            (-7.25, 9.65, 0.34, 0.58, pz - 1.16, pz + 1.16),
+            # Pier left-side rope railing (blocks walking off left rope edge)
+            (-6.85, 9.45, 0.58, 1.12, pz - 1.12, pz - 0.94),
         ]
         if not self.door_open:
-            boxes.append((cx + 1.75, cx + 2.25, gy, gy + 2.5, cz - 0.65, cz + 0.65))
-        for (sx, sz), half in ((self.grill_pos, 0.55), (self.crate_pos, 0.60), (self.board_pos, 0.50)):
-            sy = float(self.bottom_fn(sx, sz))
-            boxes.append((sx - half, sx + half, sy, sy + 2.0, sz - half, sz + half))
-        # Coastal rock & sea stack colliders
-        for rx, rz, rsc, _, var in self.rocks:
-            ry = float(self.bottom_fn(rx, rz))
-            rad = (1.55 if var == 1 else 1.25) * rsc
-            h = (3.4 if var == 1 else 1.5) * rsc
-            boxes.append((rx - rad, rx + rad, ry - 0.5, ry + h, rz - rad, rz + rad))
+            boxes.append((cx + 1.90, cx + 2.18, gy + 0.18, gy + 2.18, cz - 0.64, cz + 0.64))
+        # Camp BBQ Grill, Fish-Prep Worktable, Ammo Crate & Mission Board
+        gx, gz = self.grill_pos
+        ggy = float(self.bottom_fn(gx, gz))
+        boxes.append((gx - 0.52, gx + 0.52, ggy, ggy + 1.28, gz - 0.52, gz + 0.52))
+        boxes.append((gx - 0.72, gx + 0.72, ggy, ggy + 0.92, gz - 1.42, gz - 0.68))
+        ax, az = self.crate_pos
+        ay = float(self.bottom_fn(ax, az))
+        boxes.append((ax - 0.56, ax + 0.56, ay, ay + 0.78, az - 0.40, az + 0.40))
+        bx, bz = self.board_pos
+        by = float(self.bottom_fn(bx, bz))
+        boxes.append((bx - 0.24, bx + 0.24, by, by + 2.30, bz - 0.72, bz + 0.72))
         return boxes
 
-    def resolve_collision(self, old_x, old_z, new_x, new_z, cam_height, scene=None, radius=0.45):
-        if not self.collision_enabled:
-            return new_x, new_z
+    def cylinder_colliders(self, ref_x, ref_z):
+        """Return solid vertical cylinders (x, z, r, y0, y1) for trees, palms, pier pilings & porch posts."""
+        cyls = []
+        # 1. Porch support posts & fish barrel
+        cx, cz = self.cabin_pos
+        gy = float(self.bottom_fn(cx, cz))
+        for pz_off in (-1.92, -0.78, 0.78, 1.92):
+            cyls.append((cx + 3.32, cz + pz_off, 0.12, gy + 0.10, gy + 2.75))
+        cyls.append((cx + 2.78, cz + 1.42, 0.30, gy + 0.18, gy + 0.92))
+
+        # 2. All 18 wooden pier pilings / mooring bollards along the 16.5m pier (solid above & underwater!)
+        pz = self.pier_z
+        for px in (-6.8, -4.8, -2.8, -0.8, 1.2, 3.2, 5.2, 7.2, 9.4):
+            for sgn in (-1.0, 1.0):
+                cyls.append((px, pz + sgn * 1.02, 0.16, -3.2, 1.30))
+
+        # 3. Tropical grove tree trunks near player (palms, banana clumps & inland banyan trees)
+        for fx, fz, kind, fsc, _ in self.forest:
+            if kind == "bush":
+                continue
+            if (fx - ref_x) ** 2 + (fz - ref_z) ** 2 > 14.0 ** 2:
+                continue
+            fy = float(self.bottom_fn(fx, fz))
+            rad = (0.44 if kind == "broadleaf" else 0.32) * fsc
+            h = (4.6 if kind == "broadleaf" else 5.8) * fsc
+            cyls.append((fx, fz, rad, fy - 0.4, fy + h))
+
+        # 4. Scattered mid/upper beach coconut palms near player (kept well back from wet sand!)
+        from .handheld import palms as _palms_fn
+        for px_p, pz_p, size in _palms_fn(ref_x, ref_z, 14):
+            if px_p > -14.0 or math.hypot(px_p - cx, pz_p - cz) < 5.6:
+                continue
+            py = float(self.bottom_fn(px_p, pz_p))
+            sc = size / 11.5
+            cyls.append((px_p, pz_p, 0.30 * sc, py - 0.4, py + 6.0 * sc))
+        return cyls
+
+    def rock_ellipsoids(self, ref_x, ref_z):
+        """Return tight 3D ellipsoid colliders (cx, cy, cz, rx, ry, rz, yaw_rad) matching rock geometry."""
+        ellips = []
+        for rx_w, rz_w, rsc, ryaw_deg, rvar in self.rocks:
+            if (rx_w - ref_x) ** 2 + (rz_w - ref_z) ** 2 > 16.0 ** 2:
+                continue
+            ry_w = float(self.bottom_fn(rx_w, rz_w)) - 0.35
+            yaw_rad = math.radians(ryaw_deg)
+            cy_r, sy_r = math.cos(yaw_rad), math.sin(yaw_rad)
+            for (lx, ly, lz), (sx, sy, sz), _, _ in ROCK_LOBE_SPECS.get(rvar, ROCK_LOBE_SPECS[0]):
+                # Rotate local lobe offset by rock yaw (+Y rotation matching Transform.matrix)
+                wx = rx_w + (lx * cy_r + lz * sy_r) * rsc
+                wz = rz_w + (-lx * sy_r + lz * cy_r) * rsc
+                wy = ry_w + ly * rsc
+                # Slightly conservative 0.92 factor matches mean rock hull radius cleanly
+                ellips.append((wx, wy, wz, sx * rsc * 0.92, sy * rsc * 0.94, sz * rsc * 0.92, yaw_rad))
+        return ellips
+
+    @staticmethod
+    def _ellipsoid_y_span(px, pz, ellip, pad_xz=0.0):
+        """Return (y_bot, y_top) of an ellipsoid rock lobe at (px, pz), or None if outside."""
+        cx, cy, cz, rx, ry, rz, yaw_rad = ellip
+        dx, dz = px - cx, pz - cz
+        c, s = math.cos(-yaw_rad), math.sin(-yaw_rad)
+        lx = dx * c + dz * s
+        lz = -dx * s + dz * c
+        erx = max(rx + pad_xz, 0.1)
+        erz = max(rz + pad_xz, 0.1)
+        u2 = (lx / erx) ** 2 + (lz / erz) ** 2
+        if u2 >= 1.0:
+            return None
+        dy = ry * math.sqrt(max(0.0, 1.0 - u2))
+        y_bot = max(cy - ry * 0.55, cy - dy)
+        y_top = cy + dy
+        return y_bot, y_top
+
+    def _gather_all_boxes(self, scene=None):
         boxes = self.camp_colliders()
         if scene is not None:
             for obj in scene.objects:
@@ -1261,23 +1394,122 @@ class FisheryGame:
                 hi = pos.max(axis=0)
                 boxes.append((float(lo[0]), float(hi[0]), float(lo[1]), float(hi[1]),
                               float(lo[2]), float(hi[2])))
+        return boxes
 
-        def blocked(px, pz):
-            py_lo, py_hi = cam_height - 1.5, cam_height + 0.25
+    def resolve_collision(self, old_x, old_z, new_x, new_z, cam_height, scene=None, radius=0.45):
+        """Legacy 2D horizontal sliding collision wrapper (kept compatible with handheld & tests)."""
+        if not self.collision_enabled:
+            return new_x, new_z
+        nx, _, nz, _, _ = self.resolve_move_3d(
+            old_x, cam_height, old_z, new_x, cam_height, new_z,
+            scene=scene, radius=radius, eye_height=1.25, head_clearance=0.25,
+            max_step=0.55, swimming=False, horizontal_only=True,
+        )
+        return nx, nz
+
+    def resolve_move_3d(self, old_x, old_eye_y, old_z, new_x, new_eye_y, new_z,
+                        scene=None, radius=0.38, eye_height=1.55, head_clearance=0.24,
+                        max_step=0.46, swimming=False, horizontal_only=False):
+        """Full 3D collision resolution: horizontal sliding + step-up + walkable tops + ceilings.
+
+        Returns `(x, eye_y, z, grounded, support_y)`.
+        """
+        terrain_new = float(self.bottom_fn(new_x, new_z))
+        if not self.collision_enabled:
+            body_h = 0.42 if swimming else eye_height
+            ey = max(new_eye_y, terrain_new + body_h)
+            return new_x, ey, new_z, (ey <= terrain_new + body_h + 0.02), terrain_new
+
+        boxes = self._gather_all_boxes(scene)
+        cyls = self.cylinder_colliders(new_x, new_z)
+        ellips = self.rock_ellipsoids(new_x, new_z)
+
+        body_h = 0.36 if swimming else eye_height
+        step_allow = 0.0 if swimming else max_step
+        foot_y = old_eye_y - body_h
+        head_y = old_eye_y + head_clearance
+
+        def blocked_xz(px, pz):
+            # 1. Axis-aligned solid boxes
             for x0, x1, y0, y1, z0, z1 in boxes:
-                if py_hi < y0 or py_lo > y1:
-                    continue
                 if (x0 - radius) <= px <= (x1 + radius) and (z0 - radius) <= pz <= (z1 + radius):
+                    # Walkable low step or already standing above? Allow horizontal entry!
+                    if y1 <= foot_y + step_allow + 0.02 or y0 >= head_y - 0.02:
+                        continue
                     return True
+            # 2. Cylindrical tree trunks, pier pilings & porch posts
+            for cx, cz, cr, y0, y1 in cyls:
+                if y1 <= foot_y + step_allow + 0.02 or y0 >= head_y - 0.02:
+                    continue
+                if (px - cx) ** 2 + (pz - cz) ** 2 < (cr + radius) ** 2:
+                    return True
+            # 3. Multi-lobe 3D coastal rocks & sea stacks
+            for el in ellips:
+                span = self._ellipsoid_y_span(px, pz, el, pad_xz=radius * 0.72)
+                if span is None:
+                    continue
+                y0, y1 = span
+                if y1 <= foot_y + step_allow + 0.05 or y0 >= head_y - 0.02:
+                    continue
+                return True
             return False
 
-        if not blocked(new_x, new_z):
-            return new_x, new_z
-        if not blocked(new_x, old_z):
-            return new_x, old_z
-        if not blocked(old_x, new_z):
-            return old_x, new_z
-        return old_x, old_z
+        # Horizontal resolution with axis sliding + gentle radial pushout for smooth tree/rock glancing
+        rx, rz = new_x, new_z
+        if blocked_xz(rx, rz):
+            if not blocked_xz(new_x, old_z):
+                rx, rz = new_x, old_z
+            elif not blocked_xz(old_x, new_z):
+                rx, rz = old_x, new_z
+            else:
+                rx, rz = old_x, old_z
+
+        if horizontal_only:
+            return rx, old_eye_y, rz, False, float(self.bottom_fn(rx, rz))
+
+        # Vertical resolution at resolved (rx, rz): find highest walkable floor & lowest ceiling!
+        support_y = float(self.bottom_fn(rx, rz))
+        ceil_y = 1e6
+        foot_pad = radius * 0.65
+
+        for x0, x1, y0, y1, z0, z1 in boxes:
+            if (x0 - foot_pad) <= rx <= (x1 + foot_pad) and (z0 - foot_pad) <= rz <= (z1 + foot_pad):
+                if y1 <= foot_y + step_allow + 0.14:
+                    if y1 > support_y:
+                        support_y = y1
+                elif y0 >= head_y - 0.18:
+                    if y0 < ceil_y:
+                        ceil_y = y0
+
+        for cx, cz, cr, y0, y1 in cyls:
+            if (rx - cx) ** 2 + (rz - cz) ** 2 <= (cr + foot_pad * 0.5) ** 2:
+                if y1 <= foot_y + step_allow + 0.12 and y1 > support_y:
+                    support_y = y1
+                elif y0 >= head_y - 0.18 and y0 < ceil_y:
+                    ceil_y = y0
+
+        for el in ellips:
+            span = self._ellipsoid_y_span(rx, rz, el, pad_xz=foot_pad * 0.65)
+            if span is None:
+                continue
+            y0, y1 = span
+            if y1 <= foot_y + step_allow + 0.22:
+                if y1 > support_y:
+                    support_y = y1
+            elif y0 >= head_y - 0.18:
+                if y0 < ceil_y:
+                    ceil_y = y0
+
+        # Apply ceiling & floor constraints cleanly
+        ey = new_eye_y
+        if ey + head_clearance > ceil_y:
+            ey = ceil_y - head_clearance
+        min_eye = support_y + body_h
+        grounded = False
+        if ey <= min_eye + 0.015:
+            ey = min_eye
+            grounded = True
+        return rx, ey, rz, grounded, support_y
 
     # -- Build 3D RenderParts for GPU Renderer ---------------------------
     def world_parts(self, eye_cam, sim_time, palms_fn, include_viewmodel=True, player_cam=None, swimming=False):
@@ -1348,20 +1580,26 @@ class FisheryGame:
             parts.append(RenderPart(rock_cluster_mesh(rvar), rock_mat,
                                     Transform((rx, ry - 0.35, rz), (0, ryaw, 0), (rsc, rsc, rsc)), tag="rock"))
 
-        # 6. Inland Tropical Forest (Broadleaf Trees + Pines + Bushes)
+        # 6. Inland Tropical Forest (Palm Grove + Broadleaf + Banana/Pine + Bushes)
         f_trunk, f_canopy = forest_broadleaf_meshes()
         p_trunk, p_needles = pine_tree_meshes()
+        trunk_m, crown_m = palm_tree_meshes()
         bush_m = bush_mesh()
         bark_mat = Material(color=(0.44, 0.31, 0.20), roughness=0.86, texture="grain", texture_scale=4.0)
         leaf_mat = Material(color=(0.20, 0.52, 0.24), roughness=0.72)
         pine_mat = Material(color=(0.15, 0.42, 0.22), roughness=0.76)
         bush_mat = Material(color=(0.26, 0.58, 0.26), roughness=0.74)
+        trunk_mat = Material(color=(0.56, 0.40, 0.26), roughness=0.82, texture="grain", texture_scale=4.0)
+        crown_mat = Material(color=(0.24, 0.56, 0.28), roughness=0.68)
         for fx, fz, kind, fsc, fyaw in self.forest:
             if (fx - eye_cam.x) ** 2 + (fz - eye_cam.z) ** 2 > 54.0 ** 2:
                 continue
             fy = float(self.bottom_fn(fx, fz))
             tr = Transform((fx, fy - 0.12, fz), (0, fyaw, 0), (fsc, fsc, fsc))
-            if kind == "broadleaf":
+            if kind == "palm_grove":
+                parts.append(RenderPart(trunk_m, trunk_mat, tr, tag="palm"))
+                parts.append(RenderPart(crown_m, crown_mat, tr, tag="palm"))
+            elif kind == "broadleaf":
                 parts.append(RenderPart(f_trunk, bark_mat, tr, tag="forest"))
                 parts.append(RenderPart(f_canopy, leaf_mat, tr, tag="forest"))
             elif kind == "pine":
@@ -1371,11 +1609,8 @@ class FisheryGame:
                 parts.append(RenderPart(bush_m, bush_mat, tr, tag="forest", cast_shadow=False))
 
         # 7. Coastal Palm Trees
-        trunk_m, crown_m = palm_tree_meshes()
-        trunk_mat = Material(color=(0.56, 0.40, 0.26), roughness=0.82, texture="grain", texture_scale=4.0)
-        crown_mat = Material(color=(0.24, 0.56, 0.28), roughness=0.68)
         for px, pz, size in palms_fn(eye_cam.x, eye_cam.z, 46):
-            if math.hypot(px - cx, pz - cz) < 4.8:
+            if px > -14.0 or math.hypot(px - cx, pz - cz) < 5.6:
                 continue
             py = float(self.bottom_fn(px, pz))
             sc = size / 11.5

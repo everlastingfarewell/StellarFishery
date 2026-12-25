@@ -5,6 +5,7 @@ changes; every other frame just pastes the cached RGBA panel, which keeps the
 cost low on the handheld CPU.
 """
 import os
+import subprocess
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -15,26 +16,54 @@ FONT_CANDIDATES = (
     "/usr/trimui/res/full.ttf",
     "/usr/trimui/res/regular.ttf",
     "/usr/trimui/osd/regular.ttf",
-    # Desktop previews: the device fonts above are not on a normal Linux box.
+    # Desktop Linux CJK fonts (Arch / Ubuntu / Fedora)
+    "/usr/share/fonts/maple/MapleMono-NF-CN-Medium.ttf",
+    "/usr/share/fonts/maple/MapleMono-NF-CN-Regular.ttf",
+    "/usr/share/fonts/sarasa-gothic/Sarasa-Regular.ttc",
+    "/usr/share/fonts/sarasa-gothic/Sarasa-Light.ttc",
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Light.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf",
+    "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
 )
 _fonts = {}
+_resolved_font_path = None
 _cache = {"key": None, "image": None}
+
+
+def _find_font_path():
+    global _resolved_font_path
+    if _resolved_font_path is not None:
+        return _resolved_font_path
+    for path in FONT_CANDIDATES:
+        if path and os.path.isfile(path):
+            _resolved_font_path = path
+            return path
+    try:
+        out = subprocess.check_output(
+            ["fc-match", "-f", "%{file}", ":lang=zh"],
+            stderr=subprocess.DEVNULL, timeout=1.5, text=True,
+        ).strip()
+        if out and os.path.isfile(out):
+            _resolved_font_path = out
+            return out
+    except Exception:
+        pass
+    _resolved_font_path = ""
+    return ""
 
 
 def font(size):
     if size in _fonts:
         return _fonts[size]
     chosen = None
-    for path in FONT_CANDIDATES:
-        if path and os.path.isfile(path):
-            try:
-                chosen = ImageFont.truetype(path, size)
-                break
-            except OSError:
-                chosen = None
+    path = _find_font_path()
+    if path:
+        try:
+            chosen = ImageFont.truetype(path, size)
+        except OSError:
+            chosen = None
     if chosen is None:
         chosen = ImageFont.load_default(size=size)
     _fonts[size] = chosen
@@ -256,36 +285,56 @@ def draw_browser(browser, width, height):
     return image
 
 
-def draw_fishing_qte(fishing, species_name, width, height):
-    """Draw the top-center dual-stick tension bar & reel progress widget during fishing QTE."""
+def draw_fishing_qte(fishing, species_name, width, height, desktop=False):
+    """Draw the top-center tension bar & reel progress widget during fishing QTE."""
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     painter = ImageDraw.Draw(image)
     bar_w = min(int(width * 0.56), 580)
     panel_w = bar_w + 56
     panel_h = 152
     x0 = (width - panel_w) // 2
-    y0 = max(64, int(height * 0.11))
+    y0 = max(92, int(height * 0.13))
     x1, y1 = x0 + panel_w, y0 + panel_h
 
     border = (255, 95, 75, 240) if fishing.fish_thrashing else (105, 225, 210, 230)
-    painter.rounded_rectangle((x0, y0, x1, y1), radius=14, fill=(8, 16, 24, 218),
-                              outline=border, width=3)
+    painter.rounded_rectangle((x0, y0, x1, y1), radius=14, fill=(8, 16, 24, 212),
+                              outline=border, width=2)
 
     title_f = font(max(16, height // 40))
     sub_f = font(max(13, height // 54))
 
-    if fishing.tension > fishing.safe_hi:
-        status = f"【{species_name}】太用力! 双摇杆往前送杆!"
-        s_col = (255, 110, 90, 255)
-    elif fishing.tension < fishing.safe_lo:
-        status = f"【{species_name}】太松了! 双摇杆往后拉杆!"
-        s_col = (255, 195, 85, 255)
-    elif fishing.fish_thrashing:
-        status = f"【{species_name}】猛烈挣扎中! 稳住/轻微送杆!"
-        s_col = (255, 150, 90, 255)
+    if desktop:
+        if fishing.tension > fishing.safe_hi:
+            if fishing.fish_thrashing and fishing.hand_pull <= 0.1:
+                status = f"【{species_name}】大鱼猛冲拉紧鱼线! 按 W 放线卸力"
+            else:
+                status = f"【{species_name}】拉力过大! 松开左键 / 按 W 放线!"
+            s_col = (255, 110, 90, 255)
+        elif fishing.tension < fishing.safe_lo:
+            status = f"【{species_name}】鱼线偏松! 按住左键或 S 拉杆收线"
+            s_col = (255, 195, 85, 255)
+        elif fishing.fish_thrashing:
+            status = f"【{species_name}】正在挣扎! 松手稳住或轻按 W 卸力"
+            s_col = (255, 165, 95, 255)
+        else:
+            status = f"【{species_name}】稳住绿区! 按住左键或 S 轻拉收线"
+            s_col = (125, 245, 185, 255)
     else:
-        status = f"【{species_name}】体力下降! 双摇杆往后拉杆收线!"
-        s_col = (125, 245, 185, 255)
+        if fishing.tension > fishing.safe_hi:
+            if fishing.fish_thrashing and fishing.hand_pull <= 0.1:
+                status = f"【{species_name}】猛冲拉紧! 双摇杆往前送杆!"
+            else:
+                status = f"【{species_name}】太用力! 双摇杆往前送杆!"
+            s_col = (255, 110, 90, 255)
+        elif fishing.tension < fishing.safe_lo:
+            status = f"【{species_name}】太松了! 双摇杆往后拉杆!"
+            s_col = (255, 195, 85, 255)
+        elif fishing.fish_thrashing:
+            status = f"【{species_name}】猛烈挣扎中! 稳住/轻微送杆!"
+            s_col = (255, 150, 90, 255)
+        else:
+            status = f"【{species_name}】体力下降! 双摇杆往后拉杆收线!"
+            s_col = (125, 245, 185, 255)
 
     painter.text((x0 + 24, y0 + 12), status, font=title_f, fill=s_col)
 
@@ -316,22 +365,106 @@ def draw_fishing_qte(fishing, species_name, width, height):
     painter.text((bx1 - 95, py0 - 2), f"收线 {int(fishing.progress * 100)}%",
                  font=sub_f, fill=(245, 250, 255, 255))
 
-    # Left / Right hand live indicator + controls hint
-    def hand_str(val):
-        if val > 0.2:
-            return "后拉"
-        if val < -0.2:
-            return "前送"
-        return "保持"
-
     risk_txt = ""
     if fishing.snap_risk > 0.08:
         risk_txt = f"  断线风险:{int(fishing.snap_risk * 100)}%"
     elif fishing.slack_risk > 0.08:
         risk_txt = f"  脱钩风险:{int(fishing.slack_risk * 100)}%"
 
-    hint = f"左手:{hand_str(fishing.left_hand)}  右手:{hand_str(fishing.right_hand)}  |  后拉=拉杆  前推=送杆  X=放弃{risk_txt}"
+    if desktop:
+        act = "拉杆中" if fishing.hand_pull > 0.15 else ("放线中" if fishing.hand_pull < -0.15 else "保持")
+        hint = f"状态:{act}  |  左键 / S 拉杆  ·  W 放线卸力  ·  Esc 放弃{risk_txt}"
+    else:
+        def hand_str(val):
+            if val > 0.2:
+                return "后拉"
+            if val < -0.2:
+                return "前送"
+            return "保持"
+        hint = f"左手:{hand_str(fishing.left_hand)}  右手:{hand_str(fishing.right_hand)}  |  后拉=拉杆  前推=送杆  X=放弃{risk_txt}"
     painter.text((x0 + 24, y1 - 30), hint, font=sub_f, fill=(195, 225, 230, 255))
+    return image
+
+
+def draw_help_modal(width, height, status_text=""):
+    """Draw a sleek frosted-glass centered Help modal (paired with GPU backdrop blur)."""
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    painter = ImageDraw.Draw(image)
+
+    panel_w = min(int(width * 0.88), 1080)
+    panel_h = min(int(height * 0.82), 570)
+    x0 = (width - panel_w) // 2
+    y0 = (height - panel_h) // 2
+    x1, y1 = x0 + panel_w, y0 + panel_h
+
+    # Subtle translucent glass card (actual background blur is done on GPU in Pass 5!)
+    painter.rounded_rectangle((x0, y0, x1, y1), radius=18, fill=(10, 20, 30, 188),
+                              outline=(125, 220, 232, 195), width=2)
+    painter.rounded_rectangle((x0 + 2, y0 + 2, x1 - 2, y1 - 2), radius=16,
+                              outline=(255, 255, 255, 28), width=1)
+
+    title_f = font(max(18, min(24, height // 32)))
+    sec_f = font(max(14, min(17, height // 44)))
+    key_f = font(max(12, min(14, height // 54)))
+    desc_f = font(max(12, min(14, height // 52)))
+
+    # Header bar
+    painter.text((x0 + 28, y0 + 20), "StellarFishery 操作与答辩演示帮助", font=title_f, fill=(225, 248, 252, 255))
+    close_txt = "Ctrl+H / Esc 关闭"
+    cb = painter.textbbox((0, 0), close_txt, font=key_f)
+    cw, ch = cb[2] - cb[0], cb[3] - cb[1]
+    painter.rounded_rectangle((x1 - cw - 48, y0 + 20, x1 - 24, y0 + 20 + ch + 14),
+                              radius=8, fill=(28, 62, 74, 205), outline=(110, 205, 215, 165), width=1)
+    painter.text((x1 - cw - 36, y0 + 26 - cb[1]), close_txt, font=key_f, fill=(205, 244, 248, 255))
+    painter.line((x0 + 24, y0 + 62, x1 - 24, y0 + 62), fill=(110, 195, 210, 85), width=1)
+
+    left_items = [
+        ("WASD / Shift", "行走 / 水中按视角 3D 游泳与下潜"),
+        ("Space", "陆地跳跃 / 水中踩水上浮"),
+        ("右键拖 / 滚轮", "旋转视角 / 人物视距缩放 (一↔三人称平滑切换)"),
+        ("V / Tab", "切换第一 / 第三人称（含 3D 游泳朝向）"),
+        ("1–4 / 左键", "切换海钓竿·鱼枪 / 抛竿·拉杆·射击"),
+        ("左键·S / W", "钓鱼 QTE 拉杆收线 / 放线卸力"),
+        ("F", "营地互动（开门 / 烹饪 / 补弹 / 交任务）"),
+        ("M / Enter", "打开 8 页课程基础功能菜单（建模等）"),
+    ]
+    right_items = [
+        ("F1", "切换时段光照（晴空 / 上午 / 日落 / 逆光）"),
+        ("F2", "切换 64×64 FFT 海况频谱（平镜 → 风浪）"),
+        ("F3", "切换自研 Loop 细分曲面等级（L0 / L1 / L2）"),
+        ("F4", "开关半分辨率 SSAO 环境光遮蔽"),
+        ("F5", "开关双级联 CSM 实时软阴影"),
+        ("F6", "水面光学对比（全效 / 关SSR / 关焦散 / 关泡沫）"),
+        ("F7", "一键传送（海岸栈桥 / 渔场营地 / 水下珊瑚礁）"),
+        ("F8", "保存无菜单高清截图（shots/desktop-NNN.png）"),
+        ("F9 / F10", "通用线框视图（Clipmap·细分）/ 隐藏 HUD"),
+        ("K / 中键", "前方水面投放 2D Wave PDE 冲击波纹"),
+    ]
+
+    mid_x = x0 + int(panel_w * 0.50)
+    painter.line((mid_x, y0 + 76, mid_x, y1 - 54), fill=(110, 195, 210, 65), width=1)
+
+    def draw_col(col_x, key_col_w, heading, items):
+        painter.text((col_x, y0 + 76), heading, font=sec_f, fill=(255, 224, 138, 255))
+        avail_h = max(200, (y1 - 58) - (y0 + 112))
+        row_h = min(40, avail_h // max(len(items), 1))
+        for idx, (k_txt, desc) in enumerate(items):
+            ry = y0 + 110 + idx * row_h
+            kb = painter.textbbox((0, 0), k_txt, font=key_f)
+            kw, kh = kb[2] - kb[0], kb[3] - kb[1]
+            pill_w = min(key_col_w - 10, kw + 16)
+            painter.rounded_rectangle((col_x, ry + 1, col_x + pill_w, ry + kh + 11),
+                                      radius=6, fill=(24, 52, 66, 210), outline=(105, 195, 210, 145), width=1)
+            painter.text((col_x + 8, ry + 6 - kb[1]), k_txt, font=key_f, fill=(165, 242, 248, 255))
+            painter.text((col_x + key_col_w, ry + 5), desc, font=desc_f, fill=(224, 238, 242, 245))
+
+    draw_col(x0 + 26, min(134, int(panel_w * 0.13)), "漫游、游泳与捕鱼交互", left_items)
+    draw_col(mid_x + 22, min(98, int(panel_w * 0.095)), "图形学答辩演示热键", right_items)
+
+    # Footer live status bar inside modal
+    painter.line((x0 + 24, y1 - 46, x1 - 24, y1 - 46), fill=(110, 195, 210, 75), width=1)
+    if status_text:
+        painter.text((x0 + 28, y1 - 34), status_text, font=key_f, fill=(165, 220, 228, 240))
     return image
 
 

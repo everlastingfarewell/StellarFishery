@@ -1,0 +1,1787 @@
+"""Desktop High-Precision Vulkan / OpenGL 4.6 Renderer for StellarFishery.
+
+Unifies all four graphical milestones into one real-time 60fps desktop pipeline:
+  - M1 Physical Optical Ocean:
+      * 3-Cascade 64x64 Directional JONSWAP GPU IFFT (256m / 32m / 4m + 320m swell)
+      * 128x128 scrolling 2D damped wave PDE contact solver (swim wake, bobber, shots)
+      * 128x128 persistent Jacobian whitecap + 2D shore surf + swash wetness solver
+      * 8-level stitched GPU Clipmap (0.125m near player to 512m horizon)
+      * True Screen-Space Refraction + Foreground Leak Rejection + Beer-Lambert
+      * 64-step Screen-Space Reflection (SSR) + Wave-Crest SSS + Snell's Window
+      * Live GPU-FFT-driven chromatic underwater caustics
+  - M2 High-Precision Beach Sand & Coastal Integration:
+      * Adaptive near-dense coastal terrain mesh (~0.25m at shore to +-224m horizon)
+      * Shared 512x512 2D bathymetry heightmap for synchronized shoaling & surf
+      * Wind-ripple bump normals, quartz sand sparkle glints, dynamic wet swash zone
+  - M3 Global Precision:
+      * Reversed-Z depth32float + 4x MSAA MRT (rgba16float HDR + G-Buffer)
+      * 2-Cascade 2048x2048 CSM soft shadows (16-tap rotated Poisson PCF)
+      * Half-resolution SSAO + depth-aware bilateral blur
+      * Bright-pass solar bloom + ACES Filmic Tone Mapping + live Loop Subdivision
+  - M4 Art-Style Cohesive Mid-Poly Assets:
+      * Upgrades palms, broadleaf/pine forest, Loop-subdivided boulders & fish,
+        and detailed first-person weapons & flexing fishing rod.
+"""
+import math
+from pathlib import Path
+import time
+
+import numpy as np
+from PIL import Image
+import wgpu
+
+from .assets_hq import (
+    _icosahedron_mesh,
+    hq_board_parts,
+    hq_broadleaf_meshes,
+    hq_bush_mesh,
+    hq_cabin_parts,
+    hq_coral_mesh,
+    hq_crate_parts,
+    hq_fish_mesh,
+    hq_fishing_rod_parts,
+    hq_grill_parts,
+    hq_palm_meshes,
+    hq_pier_parts,
+    hq_pine_meshes,
+    hq_rock_mesh,
+    hq_weapon_parts,
+    hq_worktable_parts,
+)
+from .character import build_character_parts
+from .config import CONTACT_THICKNESS, DENSITY, DT, DX, N, SHADERS, SPEED
+from .game import SPECIES_INFO, RenderPart, _cached, _transform_mesh, build_fishing_line_parts
+from .handheld import bottom_height, palms
+from .mesh import rings as clipmap_rings
+from .scene import Material, Mesh, Transform, cube, cylinder, sphere
+from .subdiv import loop_subdivide
+
+FFT_SIZE = 64
+FFT_LENGTHS = (256.0, 32.0, 4.0)
+CSM_SIZE = 1536
+BATH_SIZE = 512
+BATH_HALF_SPAN = 128.0
+MAX_DRAWS = 1536
+OBJ_STRIDE = 256
+FRAME_BYTES = 480  # 4*mat4 (256) + 14*vec4 (224) = 480 bytes
+MAX_CONTACTS = 64
+TEX_IDS = {"plain": 0.0, "checker": 1.0, "stripes": 2.0, "grain": 3.0}
+
+SEA_PRESETS = [
+    {"name": "平镜浅湾", "speed": 2.0, "swell": 0.00, "chop": 0.78, "wind_factor": 0.45},
+    {"name": "热带微风", "speed": 4.2, "swell": 0.12, "chop": 1.15, "wind_factor": 1.00},
+    {"name": "涌浪海湾", "speed": 6.0, "swell": 0.26, "chop": 1.35, "wind_factor": 1.35},
+    {"name": "风浪大作", "speed": 8.2, "swell": 0.42, "chop": 1.55, "wind_factor": 1.75},
+]
+
+TIME_PRESETS = [
+    ("热带晴空", (0.42, 0.78, -0.46), 1.15, 0.34),
+    ("上午海湾", (0.58, 0.62, -0.52), 1.12, 0.32),
+    ("金色日落", (0.94, 0.14, -0.30), 1.32, 0.28),
+    ("逆光碎金", (-0.52, 0.34, 0.78), 1.24, 0.30),
+]
+
+
+def jonswap_seeds_64(speed=4.2, direction=0.72, fetch=14000.0, spread=4):
+    """Build 3-cascade 64x64 directional JONSWAP complex spectrum seeds."""
+    rng = np.random.default_rng(1729)
+    bands = []
+    for band, length in enumerate(FFT_LENGTHS):
+        dk = 2.0 * np.pi / length
+        kx_1d = np.fft.fftfreq(FFT_SIZE) * FFT_SIZE * dk
+        kz_1d = np.fft.fftfreq(FFT_SIZE) * FFT_SIZE * dk
+        x, z = np.meshgrid(kx_1d, kz_1d)
+        k = np.maximum(np.hypot(x, z), 1e-12)
+        omega = np.sqrt(9.81 * k)
+        sp = max(speed, 0.01)
+        peak = 22.0 * (9.81 ** 2 / (sp * fetch)) ** (1.0 / 3.0)
+        sigma = np.where(omega < peak, 0.07, 0.09)
+        gamma = 3.3 ** np.exp(-0.5 * ((omega - peak) / (sigma * peak)) ** 2)
+        alpha = 0.076 * (sp ** 2 / (fetch * 9.81)) ** 0.22
+        spectrum = alpha * (9.81 ** 2) / (omega ** 5) * np.exp(-1.25 * (peak / omega) ** 4) * gamma
+        theta = np.arctan2(z, x) - direction
+        angles = np.arange(2048) * (2.0 * np.pi / 2048.0)
+        norm = (np.maximum(0.0, np.cos(angles)) ** spread).mean()
+        angular = (np.maximum(0.0, np.cos(theta)) ** spread) / (2.0 * np.pi * norm)
+
+        def fade(lo, hi):
+            t = np.clip((k - lo) / (hi - lo), 0.0, 1.0)
+            return t * t * (3.0 - 2.0 * t)
+
+        a, b = fade(0.20, 0.35), fade(1.6, 2.8)
+        weight = (1.0 - a, a - b, b)[band]
+        variance = spectrum * angular * weight * (dk ** 2) * omega / (2.0 * k * k)
+        phase = (rng.normal(size=k.shape) + 1j * rng.normal(size=k.shape)) * np.sqrt(variance / 4.0)
+        phase[0, 0] = 0.0
+        phase[FFT_SIZE // 2, :] = 0.0
+        phase[:, FFT_SIZE // 2] = 0.0
+        bands.append(phase * (1.0 if speed > 0.01 else 0.0))
+    return np.stack(bands).astype(np.complex64)
+
+
+def tropical_shore_x(z):
+    """Smooth, organically curved tropical bay shoreline with coves & rhythmic beach cusps."""
+    za = np.asarray(z, dtype=np.float32)
+    out = (
+        -2.2
+        + 2.85 * np.sin(za * 0.055 + 0.65)
+        + 1.35 * np.sin(za * 0.145 - 0.85)
+        + 0.58 * np.cos(za * 0.31 + 1.2)
+        + 0.24 * np.sin(za * 0.62 - 0.35)
+    ).astype(np.float32)
+    if np.isscalar(z):
+        return float(out)
+    return out
+
+
+def coastal_height(x, z):
+    """High-precision multi-tier tropical beach & offshore reef bathymetry.
+
+    Zones relative to curved waterline d = x - tropical_shore_x(z):
+      - Offshore seabed (d > 0): gentle turquoise reef shelf -> deeper offshore channel
+      - Wet swash foreshore (-6.5 <= d <= 0): gentle ~4.2 deg slope for dramatic 3.5-5m wave run-up
+      - Wide dry beach dunes (-23.0 <= d < -6.5): 16.5m open golden sand with real +-0.35m rolling hollows
+      - Inland jungle terrace (d < -23.0): rises smoothly to +4.6m tropical palm/banyan grove
+    Flattens gently around cabin (-22, -10), camp (-15.5, -9.2) & pier entrance (-7.2, -12).
+    """
+    xa = np.asarray(x, dtype=np.float32)
+    za = np.asarray(z, dtype=np.float32)
+    shore = tropical_shore_x(za)
+    d = xa - shore  # <0 inland (land), >0 offshore (ocean)
+
+    # 1. Piecewise C1-smooth multi-tier coastal elevation profile
+    # Offshore: gentle shallow shelf (0.145) deepening to 0.24 beyond 10m offshore
+    sea_depth = -(0.145 * np.maximum(d, 0.0) + 0.095 * np.maximum(d - 10.0, 0.0))
+
+    # Onshore: gentle 4.2 deg swash ramp (0..6.5m), wide gently rising dry beach (6.5..23m), inland jungle ridge (>23m)
+    inland = np.maximum(-d, 0.0)
+    swash_ramp = 0.073 * np.minimum(inland, 6.5)
+    dry_beach = 0.074 * np.clip(inland - 6.5, 0.0, 16.5)
+    jungle_rise = 0.185 * np.maximum(inland - 23.0, 0.0)
+    land_h = np.minimum(swash_ramp + dry_beach + jungle_rise, 4.6)
+    base = np.where(d >= 0.0, sea_depth, land_h).astype(np.float32)
+
+    # 2. Pronounced soft rolling sand-dune swells, gentle depressions & wind-scoured bowls!
+    # Strongest on the wide dry mid/upper beach (inland 4..24m), gentle ripples on foreshore & shallow seabed.
+    dry_mask = np.clip((inland - 3.6) / 4.2, 0.0, 1.0) * np.clip((28.0 - inland) / 5.5, 0.0, 1.0)
+    sea_mask = np.clip(d / 2.5, 0.0, 1.0) * np.clip((26.0 - d) / 10.0, 0.0, 1.0)
+
+    dune_macro = (
+        0.38 * np.sin(xa * 0.19 + za * 0.11 + 0.4) * np.cos(za * 0.14 - xa * 0.08)
+        + 0.22 * np.sin(xa * 0.38 - za * 0.28 + 1.1)
+    )
+    sand_bowls = (
+        0.13 * np.cos(xa * 0.72 + za * 0.60) * np.sin(xa * 0.48 - za * 0.56)
+        + 0.045 * np.sin(xa * 1.35 - za * 1.18)
+    )
+    foreshore_cusp = 0.055 * np.sin(za * 0.31 + 1.2) * np.exp(-((inland - 3.0) / 3.2) ** 2)
+    seabed_bars = (0.11 * np.sin(d * 0.52 + za * 0.11) + 0.05 * np.cos(xa * 0.85 - za * 0.65)) * sea_mask
+
+    undul = (dune_macro + sand_bowls) * (0.18 + 0.82 * dry_mask) + foreshore_cusp + seabed_bars
+
+    # 3. Flatten smoothly around cabin (-22, -10), camp (-15.5, -9.2) & pier landward ramp (-7.2, -12)
+    d_cabin = np.hypot(xa + 22.0, za + 10.0)
+    d_camp = np.hypot(xa + 15.5, za + 9.2)
+    d_pier = np.hypot(xa + 7.2, za + 12.0)
+    camp_mask = (
+        np.clip((d_cabin - 3.8) / 3.8, 0.0, 1.0)
+        * np.clip((d_camp - 3.4) / 3.6, 0.0, 1.0)
+        * np.clip((d_pier - 2.2) / 3.4, 0.0, 1.0)
+    )
+    out = base + (undul * camp_mask).astype(np.float32)
+    # Keep wet waterline clean so gentle swash ramp never forms stray dry puddles below 0
+    if np.isscalar(x) and np.isscalar(z):
+        return float(out)
+    return out
+
+
+def build_adaptive_coast_mesh(cx: float, cz: float, cells: int = 224) -> Mesh:
+    """Build non-uniform shoreline-dense coastal terrain mesh (~0.16m near -> +-224m far)."""
+    u = np.linspace(-1.0, 1.0, cells + 1, dtype=np.float32)
+    # Cubic stretch keeps ~0.16m vertex resolution around player/shore while reaching +-224m
+    offsets = 18.0 * u + 206.0 * (u ** 3)
+    xs = cx + offsets
+    zs = cz + offsets
+    gx, gz = np.meshgrid(xs, zs, indexing="xy")
+    gy = coastal_height(gx, gz).astype(np.float32)
+
+    eps = 0.25
+    hx = (coastal_height(gx + eps, gz) - coastal_height(gx - eps, gz)) / (2.0 * eps)
+    hz = (coastal_height(gx, gz + eps) - coastal_height(gx, gz - eps)) / (2.0 * eps)
+    nrm = np.stack((-hx, np.ones_like(hx), -hz), axis=-1).astype(np.float32)
+    nrm /= np.maximum(np.linalg.norm(nrm, axis=-1, keepdims=True), 1e-6)
+
+    pos = np.stack((gx, gy, gz), axis=-1).reshape(-1, 3).astype(np.float32)
+    nrm = nrm.reshape(-1, 3)
+    uvs = np.stack((gx * 0.05, gz * 0.05), axis=-1).reshape(-1, 2).astype(np.float32)
+
+    stride = cells + 1
+    i = np.arange(cells, dtype=np.int32)
+    j = np.arange(cells, dtype=np.int32)
+    ii, jj = np.meshgrid(i, j, indexing="xy")
+    a = (jj * stride + ii).ravel()
+    b = a + 1
+    c = a + stride
+    d = c + 1
+    faces = np.empty((len(a) * 2, 3), dtype=np.int32)
+    faces[0::2] = np.stack((a, c, b), axis=-1)
+    faces[1::2] = np.stack((b, c, d), axis=-1)
+    return Mesh(pos, nrm, uvs, faces)
+
+
+def camera_basis(camera, pitch=None):
+    p = camera.pitch if pitch is None else pitch
+    cy, sy = math.cos(camera.yaw), math.sin(camera.yaw)
+    cp, sp = math.cos(p), math.sin(p)
+    right = np.array([cy, 0.0, -sy], np.float32)
+    up = np.array([-sy * sp, cp, -cy * sp], np.float32)
+    fwd = np.array([sy * cp, sp, cy * cp], np.float32)
+    return right, up, fwd
+
+
+def reversed_z_view_proj(camera, width: int, height: int, fov_y_deg: float = 60.0,
+                         near: float = 0.14, far: float = 600.0):
+    """Build Reversed-Z [0, 1] View-Projection and its inverse for zero far-field Z-fighting."""
+    right, up, fwd = camera_basis(camera)
+    eye = np.array([camera.x, camera.height, camera.z], np.float32)
+    V = np.eye(4, dtype=np.float32)
+    V[0, :3] = right
+    V[1, :3] = up
+    V[2, :3] = fwd
+    V[0, 3] = -float(np.dot(right, eye))
+    V[1, 3] = -float(np.dot(up, eye))
+    V[2, 3] = -float(np.dot(fwd, eye))
+
+    aspect = width / float(max(height, 1))
+    fy = 1.0 / math.tan(math.radians(fov_y_deg) * 0.5)
+    fx = fy / aspect
+    P = np.zeros((4, 4), dtype=np.float32)
+    P[0, 0] = fx
+    P[1, 1] = fy
+    # Reversed-Z: z_near -> 1.0, z_far -> 0.0; clip.w = +view_z
+    P[2, 2] = -near / (far - near)
+    P[2, 3] = (far * near) / (far - near)
+    P[3, 2] = 1.0
+
+    vp = (P @ V).astype(np.float32)
+    inv_vp = np.linalg.inv(vp).astype(np.float32)
+    return vp, inv_vp, right, up, fwd
+
+
+def csm_light_vp(sun_dir, center, extent: float, near: float = 1.0, far: float = 180.0):
+    """Texel-snapped orthographic light view-projection matrix for one shadow cascade."""
+    sun = np.asarray(sun_dir, np.float32)
+    sn = float(np.linalg.norm(sun))
+    sun = sun / sn if sn > 1e-6 else np.array([0.42, 0.78, -0.46], np.float32)
+    fwd = -sun
+    ref = np.array([0.0, 1.0, 0.0], np.float32) if abs(sun[1]) < 0.96 else np.array([1.0, 0.0, 0.0], np.float32)
+    right = np.cross(ref, fwd)
+    right /= max(float(np.linalg.norm(right)), 1e-6)
+    up = np.cross(fwd, right)
+
+    # Snap light center to shadow-map texel grid to eliminate shadow swimming!
+    c = np.asarray(center, np.float32)
+    texel = (2.0 * extent) / CSM_SIZE
+    cx_l = math.floor(float(np.dot(c, right)) / texel) * texel
+    cy_l = math.floor(float(np.dot(c, up)) / texel) * texel
+    cz_l = float(np.dot(c, fwd))
+    snapped_center = right * cx_l + up * cy_l + fwd * cz_l
+    eye = snapped_center + sun * 80.0
+
+    V = np.eye(4, dtype=np.float32)
+    V[0, :3] = right
+    V[1, :3] = up
+    V[2, :3] = fwd
+    V[0, 3] = -float(np.dot(right, eye))
+    V[1, 3] = -float(np.dot(up, eye))
+    V[2, 3] = -float(np.dot(fwd, eye))
+
+    O = np.zeros((4, 4), dtype=np.float32)
+    O[0, 0] = 1.0 / extent
+    O[1, 1] = 1.0 / extent
+    O[2, 2] = 1.0 / (far - near)
+    O[2, 3] = -near / (far - near)
+    O[3, 3] = 1.0
+    return (O @ V).astype(np.float32)
+
+
+def _mat_kind_and_sway(tag: str, two_sided: bool = False):
+    """Map semantic world tags to shader material kind (0..6) and wind sway."""
+    if tag in ("palm_crown", "forest_canopy", "forest_needles", "bush"):
+        return 1.0, 1.0
+    if tag == "rock":
+        return 2.0, 0.0
+    if tag in ("pier", "cabin", "cabin_door", "board", "table", "palm_trunk", "forest_trunk"):
+        return 3.0, 0.12 if tag in ("palm_trunk", "forest_trunk") else 0.0
+    if tag in ("fish", "leaping_fish"):
+        return 4.0, 0.0
+    if tag == "coral":
+        return 6.0, 0.0
+    if two_sided:
+        return 5.0, 0.0
+    return 0.0, 0.0
+
+
+class DesktopHighPrecisionRenderer:
+    """Unified Desktop High-Precision Ocean + Sand + CSM + SSAO + ACES Renderer."""
+
+    def __init__(self, width: int = 1280, height: int = 720, canvas=None):
+        self.width = int(width)
+        self.height = int(height)
+        self.canvas = canvas
+
+        # Request a surface-compatible adapter when presenting directly via wgpu swapchain,
+        # otherwise use the highest-performance GPU adapter for offscreen / GLFW-GL blit.
+        if canvas is not None:
+            self.adapter = wgpu.gpu.request_adapter_sync(canvas=canvas, power_preference="high-performance")
+        else:
+            self.adapter = wgpu.gpu.request_adapter_sync(power_preference="high-performance")
+        if self.adapter is None:
+            raise RuntimeError("No GPU adapter available for desktop renderer")
+        self.backend_name = self.adapter.info.get("backend_type", "GPU")
+        self.device_name = self.adapter.info.get("device", "GPU")
+        self.supports_wireframe = True
+        self.device = self.adapter.request_device_sync()
+        self.queue = self.device.queue
+
+        # Configure swapchain if interactive GLFW canvas is supplied
+        self.context = None
+        if canvas is not None:
+            self.context = canvas.get_context("wgpu")
+            self.surface_format = self.context.get_preferred_format(self.adapter)
+            self.context.configure(device=self.device, format=self.surface_format)
+        else:
+            self.surface_format = "rgba8unorm"
+
+        # Live Graphics Feature Flags (controllable via F1..F6 hotkeys!)
+        self.sea_preset_idx = 1          # 1 = Tropical Breeze
+        self.time_preset_idx = 0         # 0 = Tropical Noon
+        self.subdiv_level = 1            # 0 / 1 / 2 live Loop subdivision
+        self.csm_enabled = True
+        self.ssao_enabled = True
+        self.ssr_enabled = True
+        self.caustics_enabled = True
+        self.foam_enabled = True
+        self.aces_enabled = True
+        self.wireframe = False
+        self.exposure = 0.96
+        self.ui_blur = 0.0               # 0..1 frosted-glass backdrop blur for Help modal
+
+        # Simulation state
+        self.sim_time = 0.0
+        self.sim_accum = 0.0
+        self.sim_origin = np.array([-N // 2, -N // 2], dtype=np.int32)
+        self.wave_phase = 0
+        self.foam_phase = 0
+        self._pending_contacts = []
+        self._prev_player_xz = None
+        self._seen_ripples = set()
+        # Ambient 3D water spray droplets, surf mist, underwater bubbles & grill embers
+        # Each entry: [x, y, z, vx, vy, vz, size, age, life, kind] (kind 0=water spray, 1=uw bubble, 2=ember)
+        self._fx_particles = []
+        self._fx_rng = np.random.default_rng(4242)
+        self._fx_unit = _icosahedron_mesh(0.5)
+
+        # Caches
+        self._mesh_cache = {}
+        self._subdiv_scene_cache = {}
+        self._terrain_center = None
+        self._terrain_gpu = None
+        self._bath_center = None
+        self._bath_origin = np.array([-BATH_HALF_SPAN, -BATH_HALF_SPAN], dtype=np.float32)
+        self._hud_key = None
+        self._lamp_mesh = sphere(0.24, rings=6, segments=10)
+
+        self._init_simulation_resources()
+        self._init_render_pipelines()
+        self._init_size_dependent_targets(self.width, self.height)
+        self.set_sea_preset(self.sea_preset_idx)
+
+    # ------------------------------------------------------------------
+    # Resource Initialization
+    # ------------------------------------------------------------------
+    def _init_simulation_resources(self):
+        d = self.device
+        st = wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST
+        uni = wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST
+
+        # 1. 3-Cascade 64x64 GPU FFT buffers
+        cells = 3 * FFT_SIZE * FFT_SIZE
+        self.fft_seed_buf = d.create_buffer(size=cells * 8, usage=st)
+        self.fft_clock_buf = d.create_buffer(size=16, usage=uni)
+        self.fft_tmp_buf = d.create_buffer(size=cells * 7 * 8, usage=wgpu.BufferUsage.STORAGE)
+        self.ocean_field_buf = d.create_buffer(size=cells * 32, usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_SRC)
+
+        # 2. 128x128 2D Wave PDE + Persistent Foam & Wet-Sand Swash buffers
+        grid_bytes = N * N * 16
+        self.wave_bufs = [d.create_buffer(size=grid_bytes, usage=st), d.create_buffer(size=grid_bytes, usage=st)]
+        self.foam_bufs = [d.create_buffer(size=grid_bytes, usage=st), d.create_buffer(size=grid_bytes, usage=st)]
+        self.sim_params_buf = d.create_buffer(size=64, usage=uni)
+        self.contacts_buf = d.create_buffer(size=MAX_CONTACTS * 32, usage=st)
+        self.bath_buf = d.create_buffer(size=BATH_SIZE * BATH_SIZE * 4, usage=st)
+        # Zero initial states cleanly
+        zeros = np.zeros(N * N * 4, dtype=np.float32).tobytes()
+        for b in (*self.wave_bufs, *self.foam_bufs):
+            self.queue.write_buffer(b, 0, zeros)
+
+        # 3. 8-Level Stitched GPU Clipmap (0.125m inner -> 512m outer) + universal line-list wire indices
+        coords, tris = clipmap_rings(levels=8, half=32)
+        tris_u32 = tris.astype(np.uint32)
+        wire_tris = np.column_stack((
+            tris_u32[:, 0], tris_u32[:, 1],
+            tris_u32[:, 1], tris_u32[:, 2],
+            tris_u32[:, 2], tris_u32[:, 0],
+        )).ravel()
+        self.clip_coords_buf = d.create_buffer_with_data(data=coords.astype(np.float32), usage=wgpu.BufferUsage.STORAGE)
+        self.clip_idx_buf = d.create_buffer_with_data(data=tris_u32, usage=wgpu.BufferUsage.INDEX)
+        self.clip_idx_count = int(tris_u32.size)
+        self.clip_wire_buf = d.create_buffer_with_data(data=wire_tris, usage=wgpu.BufferUsage.INDEX)
+        self.clip_wire_count = int(wire_tris.size)
+
+        # 4. Compile Ocean Compute Pipelines
+        sim_mod = d.create_shader_module(code=(SHADERS / "desktop_ocean_sim.wgsl").read_text())
+        self.pipe_fft_rows = d.create_compute_pipeline(layout="auto", compute={"module": sim_mod, "entry_point": "fft_rows"})
+        self.pipe_fft_cols = d.create_compute_pipeline(layout="auto", compute={"module": sim_mod, "entry_point": "fft_cols"})
+        self.pipe_wave = d.create_compute_pipeline(layout="auto", compute={"module": sim_mod, "entry_point": "wave_step"})
+        self.pipe_foam = d.create_compute_pipeline(layout="auto", compute={"module": sim_mod, "entry_point": "foam_step"})
+
+        self.bg_fft_rows = d.create_bind_group(
+            layout=self.pipe_fft_rows.get_bind_group_layout(0),
+            entries=[
+                {"binding": 0, "resource": {"buffer": self.fft_seed_buf}},
+                {"binding": 1, "resource": {"buffer": self.fft_clock_buf}},
+                {"binding": 2, "resource": {"buffer": self.fft_tmp_buf}},
+            ],
+        )
+        self.bg_fft_cols = d.create_bind_group(
+            layout=self.pipe_fft_cols.get_bind_group_layout(0),
+            entries=[
+                {"binding": 3, "resource": {"buffer": self.fft_tmp_buf}},
+                {"binding": 4, "resource": {"buffer": self.ocean_field_buf}},
+            ],
+        )
+        self.bg_wave = [
+            d.create_bind_group(
+                layout=self.pipe_wave.get_bind_group_layout(0),
+                entries=[
+                    {"binding": 5, "resource": {"buffer": self.sim_params_buf}},
+                    {"binding": 6, "resource": {"buffer": self.wave_bufs[p]}},
+                    {"binding": 7, "resource": {"buffer": self.wave_bufs[1 - p]}},
+                    {"binding": 8, "resource": {"buffer": self.contacts_buf}},
+                ],
+            )
+            for p in (0, 1)
+        ]
+        # Foam bind groups indexed by (wave_phase, foam_phase)
+        self.bg_foam = {}
+        for wp in (0, 1):
+            for fp in (0, 1):
+                self.bg_foam[(wp, fp)] = d.create_bind_group(
+                    layout=self.pipe_foam.get_bind_group_layout(0),
+                    entries=[
+                        {"binding": 5, "resource": {"buffer": self.sim_params_buf}},
+                        {"binding": 6, "resource": {"buffer": self.wave_bufs[wp]}},
+                        {"binding": 8, "resource": {"buffer": self.contacts_buf}},
+                        {"binding": 9, "resource": {"buffer": self.foam_bufs[fp]}},
+                        {"binding": 10, "resource": {"buffer": self.foam_bufs[1 - fp]}},
+                        {"binding": 11, "resource": {"buffer": self.ocean_field_buf}},
+                        {"binding": 12, "resource": {"buffer": self.bath_buf}},
+                    ],
+                )
+
+    def _init_render_pipelines(self):
+        d = self.device
+        self.frame_buf = d.create_buffer(size=FRAME_BYTES, usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST)
+        self.obj_buf = d.create_buffer(size=MAX_DRAWS * OBJ_STRIDE, usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST)
+        self._obj_staging = np.zeros((MAX_DRAWS, OBJ_STRIDE // 4), dtype=np.float32)
+
+        # Dual 2048x2048 CSM depth maps
+        self.csm_near_tex = d.create_texture(
+            size=(CSM_SIZE, CSM_SIZE, 1), format="depth32float",
+            usage=wgpu.TextureUsage.RENDER_ATTACHMENT | wgpu.TextureUsage.TEXTURE_BINDING,
+        )
+        self.csm_far_tex = d.create_texture(
+            size=(CSM_SIZE, CSM_SIZE, 1), format="depth32float",
+            usage=wgpu.TextureUsage.RENDER_ATTACHMENT | wgpu.TextureUsage.TEXTURE_BINDING,
+        )
+        self.csm_near_view = self.csm_near_tex.create_view()
+        self.csm_far_view = self.csm_far_tex.create_view()
+
+        self.shadow_samp = d.create_sampler(
+            mag_filter="linear", min_filter="linear", compare="less",
+            address_mode_u="clamp-to-edge", address_mode_v="clamp-to-edge",
+        )
+        self.lin_samp = d.create_sampler(
+            mag_filter="linear", min_filter="linear",
+            address_mode_u="clamp-to-edge", address_mode_v="clamp-to-edge",
+        )
+
+        # Shader modules
+        world_mod = d.create_shader_module(code=(SHADERS / "desktop_world.wgsl").read_text())
+        water_mod = d.create_shader_module(code=(SHADERS / "desktop_water.wgsl").read_text())
+        post_mod = d.create_shader_module(code=(SHADERS / "desktop_post.wgsl").read_text())
+
+        vtx_layout = [{
+            "array_stride": 32,
+            "step_mode": "vertex",
+            "attributes": [
+                {"format": "float32x3", "offset": 0, "shader_location": 0},
+                {"format": "float32x3", "offset": 12, "shader_location": 1},
+                {"format": "float32x2", "offset": 24, "shader_location": 2},
+            ],
+        }]
+
+        # Explicit shared bind group layouts for clean dynamic object offsets
+        self.bgl_obj = d.create_bind_group_layout(entries=[{
+            "binding": 0,
+            "visibility": wgpu.ShaderStage.VERTEX | wgpu.ShaderStage.FRAGMENT,
+            "buffer": {"type": "uniform", "has_dynamic_offset": True, "min_binding_size": 128},
+        }])
+        self.bg_obj = d.create_bind_group(
+            layout=self.bgl_obj,
+            entries=[{"binding": 0, "resource": {"buffer": self.obj_buf, "offset": 0, "size": 128}}],
+        )
+
+        # Pass 1: CSM Near & Far Shadow Pipelines
+        bgl_csm0 = d.create_bind_group_layout(entries=[{
+            "binding": 0, "visibility": wgpu.ShaderStage.VERTEX,
+            "buffer": {"type": "uniform", "min_binding_size": FRAME_BYTES},
+        }])
+        pl_csm = d.create_pipeline_layout(bind_group_layouts=[bgl_csm0, self.bgl_obj])
+        self.bg_csm0 = d.create_bind_group(
+            layout=bgl_csm0, entries=[{"binding": 0, "resource": {"buffer": self.frame_buf}}]
+        )
+        self.pipe_csm_near = d.create_render_pipeline(
+            layout=pl_csm,
+            vertex={"module": world_mod, "entry_point": "csm_near_vs", "buffers": vtx_layout},
+            fragment={"module": world_mod, "entry_point": "csm_alpha_fs", "targets": []},
+            primitive={"topology": "triangle-list", "cull_mode": "none"},
+            depth_stencil={"format": "depth32float", "depth_write_enabled": True, "depth_compare": "less"},
+        )
+        self.pipe_csm_far = d.create_render_pipeline(
+            layout=pl_csm,
+            vertex={"module": world_mod, "entry_point": "csm_far_vs", "buffers": vtx_layout},
+            fragment={"module": world_mod, "entry_point": "csm_alpha_fs", "targets": []},
+            primitive={"topology": "triangle-list", "cull_mode": "none"},
+            depth_stencil={"format": "depth32float", "depth_write_enabled": True, "depth_compare": "less"},
+        )
+
+        # Pass 2: Sky + Opaque 4x MSAA MRT Pipelines
+        self.bgl_world0 = d.create_bind_group_layout(entries=[
+            {"binding": 0, "visibility": wgpu.ShaderStage.VERTEX | wgpu.ShaderStage.FRAGMENT,
+             "buffer": {"type": "uniform", "min_binding_size": FRAME_BYTES}},
+            {"binding": 1, "visibility": wgpu.ShaderStage.FRAGMENT, "texture": {"sample_type": "depth"}},
+            {"binding": 2, "visibility": wgpu.ShaderStage.FRAGMENT, "texture": {"sample_type": "depth"}},
+            {"binding": 3, "visibility": wgpu.ShaderStage.FRAGMENT, "sampler": {"type": "comparison"}},
+            {"binding": 4, "visibility": wgpu.ShaderStage.FRAGMENT, "buffer": {"type": "read-only-storage"}},
+            {"binding": 5, "visibility": wgpu.ShaderStage.FRAGMENT, "buffer": {"type": "read-only-storage"}},
+            {"binding": 6, "visibility": wgpu.ShaderStage.FRAGMENT, "buffer": {"type": "read-only-storage"}},
+        ])
+        self.bg_world0 = [
+            d.create_bind_group(
+                layout=self.bgl_world0,
+                entries=[
+                    {"binding": 0, "resource": {"buffer": self.frame_buf}},
+                    {"binding": 1, "resource": self.csm_near_view},
+                    {"binding": 2, "resource": self.csm_far_view},
+                    {"binding": 3, "resource": self.shadow_samp},
+                    {"binding": 4, "resource": {"buffer": self.ocean_field_buf}},
+                    {"binding": 5, "resource": {"buffer": self.foam_bufs[fp]}},
+                    {"binding": 6, "resource": {"buffer": self.bath_buf}},
+                ],
+            )
+            for fp in (0, 1)
+        ]
+
+        pl_sky = d.create_pipeline_layout(bind_group_layouts=[self.bgl_world0])
+        self.pipe_sky = d.create_render_pipeline(
+            layout=pl_sky,
+            vertex={"module": world_mod, "entry_point": "sky_vs"},
+            fragment={"module": world_mod, "entry_point": "sky_fs",
+                      "targets": [{"format": "rgba16float"}, {"format": "rgba16float"}]},
+            primitive={"topology": "triangle-list"},
+            depth_stencil={"format": "depth32float", "depth_write_enabled": False, "depth_compare": "always"},
+            multisample={"count": 4},
+        )
+
+        pl_opaque = d.create_pipeline_layout(bind_group_layouts=[self.bgl_world0, self.bgl_obj])
+        self.pipe_opaque = d.create_render_pipeline(
+            layout=pl_opaque,
+            vertex={"module": world_mod, "entry_point": "opaque_vs", "buffers": vtx_layout},
+            fragment={"module": world_mod, "entry_point": "opaque_fs",
+                      "targets": [{"format": "rgba16float"}, {"format": "rgba16float"}]},
+            primitive={"topology": "triangle-list", "cull_mode": "none"},
+            depth_stencil={"format": "depth32float", "depth_write_enabled": True, "depth_compare": "greater"},
+            multisample={"count": 4},
+        )
+        # Universal line-list wireframe pipeline (works identically on OpenGL 4.6 and Vulkan!)
+        self.pipe_opaque_wire = d.create_render_pipeline(
+            layout=pl_opaque,
+            vertex={"module": world_mod, "entry_point": "opaque_vs", "buffers": vtx_layout},
+            fragment={"module": world_mod, "entry_point": "opaque_fs",
+                      "targets": [{"format": "rgba16float"}, {"format": "rgba16float"}]},
+            primitive={"topology": "line-list"},
+            depth_stencil={"format": "depth32float", "depth_write_enabled": True, "depth_compare": "greater"},
+            multisample={"count": 4},
+        )
+
+        # Single-target viewmodel pipeline (renders crisp held gun/rod on top of water with 4x MSAA!)
+        self.pipe_viewmodel = d.create_render_pipeline(
+            layout=pl_opaque,
+            vertex={"module": world_mod, "entry_point": "opaque_vs", "buffers": vtx_layout},
+            fragment={"module": world_mod, "entry_point": "opaque_fs",
+                      "targets": [{"format": "rgba16float"}, {"format": "rgba16float"}]},
+            primitive={"topology": "triangle-list", "cull_mode": "none"},
+            depth_stencil={"format": "depth32float", "depth_write_enabled": True, "depth_compare": "greater"},
+            multisample={"count": 4},
+        )
+
+        # Pass 3: SSAO, Bilateral Blur, Multiplicative Apply (1x and 4x)
+        self.pipe_ssao = d.create_render_pipeline(
+            layout="auto",
+            vertex={"module": post_mod, "entry_point": "full_vs"},
+            fragment={"module": post_mod, "entry_point": "ssao_fs", "targets": [{"format": "rgba8unorm"}]},
+            primitive={"topology": "triangle-list"},
+        )
+        self.pipe_ssao_blur = d.create_render_pipeline(
+            layout="auto",
+            vertex={"module": post_mod, "entry_point": "full_vs"},
+            fragment={"module": post_mod, "entry_point": "ssao_blur_fs", "targets": [{"format": "rgba8unorm"}]},
+            primitive={"topology": "triangle-list"},
+        )
+        mul_blend = {
+            "color": {"src_factor": "dst", "dst_factor": "zero", "operation": "add"},
+            "alpha": {"src_factor": "one", "dst_factor": "zero", "operation": "add"},
+        }
+        self.pipe_ao_apply_1x = d.create_render_pipeline(
+            layout="auto",
+            vertex={"module": post_mod, "entry_point": "full_vs"},
+            fragment={"module": post_mod, "entry_point": "ssao_apply_fs",
+                      "targets": [{"format": "rgba16float", "blend": mul_blend}]},
+            primitive={"topology": "triangle-list"},
+        )
+        self.pipe_ao_apply_4x = d.create_render_pipeline(
+            layout="auto",
+            vertex={"module": post_mod, "entry_point": "full_vs"},
+            fragment={"module": post_mod, "entry_point": "ssao_apply_fs",
+                      "targets": [{"format": "rgba16float", "blend": mul_blend}]},
+            primitive={"topology": "triangle-list"},
+            depth_stencil={"format": "depth32float", "depth_write_enabled": False, "depth_compare": "always"},
+            multisample={"count": 4},
+        )
+
+        # Pass 4: Physical Optical Water Surface Pipeline (shared explicit layout for solid + wireframe!)
+        self.bgl_water = d.create_bind_group_layout(entries=[
+            {"binding": 0, "visibility": wgpu.ShaderStage.VERTEX | wgpu.ShaderStage.FRAGMENT,
+             "buffer": {"type": "uniform", "min_binding_size": FRAME_BYTES}},
+            {"binding": 1, "visibility": wgpu.ShaderStage.VERTEX | wgpu.ShaderStage.FRAGMENT,
+             "buffer": {"type": "read-only-storage"}},
+            {"binding": 2, "visibility": wgpu.ShaderStage.VERTEX,
+             "buffer": {"type": "read-only-storage"}},
+            {"binding": 3, "visibility": wgpu.ShaderStage.VERTEX,
+             "buffer": {"type": "read-only-storage"}},
+            {"binding": 4, "visibility": wgpu.ShaderStage.VERTEX,
+             "buffer": {"type": "read-only-storage"}},
+            {"binding": 5, "visibility": wgpu.ShaderStage.VERTEX,
+             "buffer": {"type": "read-only-storage"}},
+            {"binding": 6, "visibility": wgpu.ShaderStage.FRAGMENT,
+             "texture": {"sample_type": "float"}},
+            {"binding": 7, "visibility": wgpu.ShaderStage.FRAGMENT,
+             "texture": {"sample_type": "float"}},
+            {"binding": 8, "visibility": wgpu.ShaderStage.FRAGMENT,
+             "sampler": {"type": "filtering"}},
+            {"binding": 9, "visibility": wgpu.ShaderStage.FRAGMENT,
+             "texture": {"sample_type": "depth"}},
+            {"binding": 10, "visibility": wgpu.ShaderStage.FRAGMENT,
+             "texture": {"sample_type": "depth"}},
+            {"binding": 11, "visibility": wgpu.ShaderStage.FRAGMENT,
+             "sampler": {"type": "comparison"}},
+        ])
+        pl_water = d.create_pipeline_layout(bind_group_layouts=[self.bgl_water])
+        self.pipe_water = d.create_render_pipeline(
+            layout=pl_water,
+            vertex={"module": water_mod, "entry_point": "water_vs"},
+            fragment={"module": water_mod, "entry_point": "water_fs",
+                      "targets": [{"format": "rgba16float"}]},
+            primitive={"topology": "triangle-list", "cull_mode": "none"},
+            depth_stencil={"format": "depth32float", "depth_write_enabled": True, "depth_compare": "greater"},
+            multisample={"count": 4},
+        )
+        self.pipe_water_wire = d.create_render_pipeline(
+            layout=pl_water,
+            vertex={"module": water_mod, "entry_point": "water_vs"},
+            fragment={"module": water_mod, "entry_point": "water_fs",
+                      "targets": [{"format": "rgba16float"}]},
+            primitive={"topology": "line-list"},
+            depth_stencil={"format": "depth32float", "depth_write_enabled": True, "depth_compare": "greater"},
+            multisample={"count": 4},
+        )
+
+        # Pass 5: HDR Bloom + ACES Filmic Tone Mapping + HUD Overlay
+        self.pipe_post = d.create_render_pipeline(
+            layout="auto",
+            vertex={"module": post_mod, "entry_point": "full_vs"},
+            fragment={"module": post_mod, "entry_point": "post_fs",
+                      "targets": [{"format": self.surface_format}]},
+            primitive={"topology": "triangle-list"},
+        )
+
+    def _init_size_dependent_targets(self, width: int, height: int):
+        self.width = max(64, int(width))
+        self.height = max(64, int(height))
+        w, h = self.width, self.height
+        hw, hh = max(32, w // 2), max(32, h // 2)
+        d = self.device
+
+        rt = wgpu.TextureUsage.RENDER_ATTACHMENT
+        rt_tex = rt | wgpu.TextureUsage.TEXTURE_BINDING
+
+        # 4x MSAA HDR + G-Buffer + Reversed-Z Depth
+        self.hdr_msaa = d.create_texture(size=(w, h, 1), format="rgba16float", sample_count=4, usage=rt)
+        self.gbuf_msaa = d.create_texture(size=(w, h, 1), format="rgba16float", sample_count=4, usage=rt)
+        self.depth_msaa = d.create_texture(size=(w, h, 1), format="depth32float", sample_count=4, usage=rt)
+
+        # 1x Resolved Opaque HDR + G-Buffer + Final Scene HDR
+        self.opaque_color = d.create_texture(size=(w, h, 1), format="rgba16float", usage=rt_tex)
+        self.opaque_gbuf = d.create_texture(size=(w, h, 1), format="rgba16float", usage=rt_tex)
+        self.scene_hdr = d.create_texture(size=(w, h, 1), format="rgba16float", usage=rt_tex)
+
+        # Half-res SSAO ping-pong targets
+        self.ssao_raw = d.create_texture(size=(hw, hh, 1), format="rgba8unorm", usage=rt_tex)
+        self.ssao_blur = d.create_texture(size=(hw, hh, 1), format="rgba8unorm", usage=rt_tex)
+
+        # HUD overlay texture (updated lazily only when HUD text/menu changes!)
+        self.hud_tex = d.create_texture(
+            size=(w, h, 1), format="rgba8unorm",
+            usage=wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.COPY_DST,
+        )
+        self.queue.write_texture(
+            {"texture": self.hud_tex},
+            np.zeros((h, w, 4), dtype=np.uint8).tobytes(),
+            {"bytes_per_row": w * 4, "rows_per_image": h},
+            (w, h, 1),
+        )
+        self._hud_key = None
+
+        # Offscreen output texture + reusable 256-byte-aligned staging buffer for fast GL-blit/screenshots
+        self.offscreen_tex = d.create_texture(
+            size=(w, h, 1), format=self.surface_format,
+            usage=rt | wgpu.TextureUsage.COPY_SRC,
+        )
+        self.offscreen_view = self.offscreen_tex.create_view()
+        self._rb_stride = ((w * 4 + 255) // 256) * 256
+        self._rb_buf = d.create_buffer(
+            size=self._rb_stride * h,
+            usage=wgpu.BufferUsage.COPY_DST | wgpu.BufferUsage.MAP_READ,
+        )
+
+        # Views
+        self.hdr_msaa_view = self.hdr_msaa.create_view()
+        self.gbuf_msaa_view = self.gbuf_msaa.create_view()
+        self.depth_msaa_view = self.depth_msaa.create_view()
+        self.opaque_color_view = self.opaque_color.create_view()
+        self.opaque_gbuf_view = self.opaque_gbuf.create_view()
+        self.scene_hdr_view = self.scene_hdr.create_view()
+        self.ssao_raw_view = self.ssao_raw.create_view()
+        self.ssao_blur_view = self.ssao_blur.create_view()
+        self.hud_view = self.hud_tex.create_view()
+
+        # Rebuild texture-dependent bind groups
+        self.bg_ssao = d.create_bind_group(
+            layout=self.pipe_ssao.get_bind_group_layout(0),
+            entries=[
+                {"binding": 0, "resource": {"buffer": self.frame_buf}},
+                {"binding": 1, "resource": self.opaque_gbuf_view},
+                {"binding": 2, "resource": self.lin_samp},
+            ],
+        )
+        self.bg_ssao_blur = d.create_bind_group(
+            layout=self.pipe_ssao_blur.get_bind_group_layout(0),
+            entries=[
+                {"binding": 0, "resource": {"buffer": self.frame_buf}},
+                {"binding": 1, "resource": self.opaque_gbuf_view},
+                {"binding": 2, "resource": self.lin_samp},
+                {"binding": 3, "resource": self.ssao_raw_view},
+            ],
+        )
+        self.bg_ao_apply_1x = d.create_bind_group(
+            layout=self.pipe_ao_apply_1x.get_bind_group_layout(0),
+            entries=[
+                {"binding": 2, "resource": self.lin_samp},
+                {"binding": 4, "resource": self.ssao_blur_view},
+            ],
+        )
+        self.bg_ao_apply_4x = d.create_bind_group(
+            layout=self.pipe_ao_apply_4x.get_bind_group_layout(0),
+            entries=[
+                {"binding": 2, "resource": self.lin_samp},
+                {"binding": 4, "resource": self.ssao_blur_view},
+            ],
+        )
+        self.bg_water = {}
+        for wp in (0, 1):
+            for fp in (0, 1):
+                self.bg_water[(wp, fp)] = d.create_bind_group(
+                    layout=self.bgl_water,
+                    entries=[
+                        {"binding": 0, "resource": {"buffer": self.frame_buf}},
+                        {"binding": 1, "resource": {"buffer": self.ocean_field_buf}},
+                        {"binding": 2, "resource": {"buffer": self.wave_bufs[wp]}},
+                        {"binding": 3, "resource": {"buffer": self.foam_bufs[fp]}},
+                        {"binding": 4, "resource": {"buffer": self.bath_buf}},
+                        {"binding": 5, "resource": {"buffer": self.clip_coords_buf}},
+                        {"binding": 6, "resource": self.opaque_color_view},
+                        {"binding": 7, "resource": self.opaque_gbuf_view},
+                        {"binding": 8, "resource": self.lin_samp},
+                        {"binding": 9, "resource": self.csm_near_view},
+                        {"binding": 10, "resource": self.csm_far_view},
+                        {"binding": 11, "resource": self.shadow_samp},
+                    ],
+                )
+        self.bg_post = d.create_bind_group(
+            layout=self.pipe_post.get_bind_group_layout(0),
+            entries=[
+                {"binding": 0, "resource": {"buffer": self.frame_buf}},
+                {"binding": 2, "resource": self.lin_samp},
+                {"binding": 5, "resource": self.scene_hdr_view},
+                {"binding": 6, "resource": self.hud_view},
+            ],
+        )
+
+    def resize(self, width: int, height: int):
+        w, h = max(64, int(width)), max(64, int(height))
+        if w != self.width or h != self.height:
+            self._init_size_dependent_targets(w, h)
+
+    # ------------------------------------------------------------------
+    # Ocean Presets & Physics Contacts
+    # ------------------------------------------------------------------
+    def set_sea_preset(self, idx: int):
+        self.sea_preset_idx = idx % len(SEA_PRESETS)
+        preset = SEA_PRESETS[self.sea_preset_idx]
+        seeds = jonswap_seeds_64(speed=preset["speed"], direction=0.72, fetch=14000.0, spread=4)
+        self.queue.write_buffer(self.fft_seed_buf, 0, seeds.tobytes())
+        return preset["name"]
+
+    def cycle_sea_preset(self):
+        return self.set_sea_preset(self.sea_preset_idx + 1)
+
+    def cycle_subdiv(self):
+        self.subdiv_level = (self.subdiv_level + 1) % 3
+        self._subdiv_scene_cache.clear()
+        return self.subdiv_level
+
+    def add_contact(self, x: float, z: float, radius: float, impulse=(0.0, -8.0, 0.0)):
+        """Queue a physical wave impulse on the 128x128 2D damped wave PDE patch."""
+        if len(self._pending_contacts) < MAX_CONTACTS:
+            self._pending_contacts.append((float(x), float(z), float(max(radius, 0.18)),
+                                           float(impulse[0]), float(impulse[1]), float(impulse[2]), False))
+
+    def add_footprint(self, x: float, z: float, radius: float = 0.22):
+        """Stamp a persistent soft-sand footprint crater into the GPU foam/sand buffer."""
+        if len(self._pending_contacts) < MAX_CONTACTS:
+            self._pending_contacts.append((float(x), float(z), float(max(radius, 0.12)),
+                                           0.0, 0.0, 0.0, True))
+
+    def _recenter_sim_grid(self, cx: float, cz: float):
+        """Scroll 128x128 ring-buffered wave & foam patch cleanly with zero stale stripes."""
+        target = np.array([int(round(cx / DX)) - N // 2, int(round(cz / DX)) - N // 2], dtype=np.int32)
+        shift = target - self.sim_origin
+        dx_s, dz_s = int(shift[0]), int(shift[1])
+        if dx_s == 0 and dz_s == 0:
+            return
+        # On teleports or large jumps (>= 12 cells = 1.5m), cleanly zero all ring buffers
+        if abs(dx_s) >= 12 or abs(dz_s) >= 12:
+            zeros = np.zeros(N * N * 4, dtype=np.float32).tobytes()
+            for b in (*self.wave_bufs, *self.foam_bufs):
+                self.queue.write_buffer(b, 0, zeros)
+        else:
+            row_zero = np.zeros(N * 4, dtype=np.float32).tobytes()
+            if dz_s != 0:
+                rows = (range(int(self.sim_origin[1]) + N, int(target[1]) + N)
+                        if dz_s > 0 else range(int(target[1]), int(self.sim_origin[1])))
+                for r in rows:
+                    off = (r & (N - 1)) * N * 16
+                    for b in (*self.wave_bufs, *self.foam_bufs):
+                        self.queue.write_buffer(b, off, row_zero)
+            if dx_s != 0:
+                cols = (range(int(self.sim_origin[0]) + N, int(target[0]) + N)
+                        if dx_s > 0 else range(int(target[0]), int(self.sim_origin[0])))
+                cell_zero = np.zeros(4, dtype=np.float32).tobytes()
+                for c in cols:
+                    col_phys = c & (N - 1)
+                    for r in range(N):
+                        off = (r * N + col_phys) * 16
+                        for b in (*self.wave_bufs, *self.foam_bufs):
+                            self.queue.write_buffer(b, off, cell_zero)
+        self.sim_origin = target
+
+    def _ensure_terrain_and_bathymetry(self, cam):
+        cx = round(cam.x / 10.0) * 10.0
+        cz = round(cam.z / 10.0) * 10.0
+        if self._terrain_center != (cx, cz):
+            self._terrain_center = (cx, cz)
+            tmesh = build_adaptive_coast_mesh(cx, cz, cells=224)
+            self._terrain_gpu = self._upload_mesh(tmesh, key="__adaptive_terrain__", force=True)
+
+        bx = round(cam.x / 24.0) * 24.0
+        bz = round(cam.z / 24.0) * 24.0
+        if self._bath_center != (bx, bz):
+            self._bath_center = (bx, bz)
+            x0 = bx - BATH_HALF_SPAN
+            z0 = bz - BATH_HALF_SPAN
+            self._bath_origin = np.array([x0, z0], dtype=np.float32)
+            xs = np.linspace(x0, bx + BATH_HALF_SPAN, BATH_SIZE, dtype=np.float32)
+            zs = np.linspace(z0, bz + BATH_HALF_SPAN, BATH_SIZE, dtype=np.float32)
+            gx, gz = np.meshgrid(xs, zs, indexing="xy")
+            bath = coastal_height(gx, gz).astype(np.float32)
+            self.queue.write_buffer(self.bath_buf, 0, bath.tobytes())
+
+    def _upload_mesh(self, mesh: Mesh, key=None, force: bool = False):
+        k = id(mesh) if key is None else key
+        if not force and k in self._mesh_cache:
+            return self._mesh_cache[k]
+        verts = np.hstack((mesh.positions, mesh.normals, mesh.uvs)).astype(np.float32)
+        faces_u32 = mesh.faces.astype(np.uint32)
+        indices = faces_u32.ravel()
+        wire_idx = np.column_stack((
+            faces_u32[:, 0], faces_u32[:, 1],
+            faces_u32[:, 1], faces_u32[:, 2],
+            faces_u32[:, 2], faces_u32[:, 0],
+        )).ravel()
+        vbuf = self.device.create_buffer_with_data(data=verts.tobytes(), usage=wgpu.BufferUsage.VERTEX)
+        ibuf = self.device.create_buffer_with_data(data=indices.tobytes(), usage=wgpu.BufferUsage.INDEX)
+        wbuf = self.device.create_buffer_with_data(data=wire_idx.tobytes(), usage=wgpu.BufferUsage.INDEX)
+        entry = (vbuf, ibuf, int(indices.size), wbuf, int(wire_idx.size))
+        self._mesh_cache[k] = entry
+        if len(self._mesh_cache) > 400:
+            self._mesh_cache.clear()
+            self._mesh_cache[k] = entry
+        return entry
+
+    def upload_hud(self, rgba_image: Image.Image, key=None):
+        """Upload PIL RGBA HUD/menu image to GPU texture (cached by key)."""
+        if key is not None and key == self._hud_key:
+            return
+        if rgba_image.size != (self.width, self.height):
+            rgba_image = rgba_image.resize((self.width, self.height), Image.Resampling.BILINEAR)
+        arr = np.asarray(rgba_image.convert("RGBA"), dtype=np.uint8)
+        self.queue.write_texture(
+            {"texture": self.hud_tex},
+            arr.tobytes(),
+            {"bytes_per_row": self.width * 4, "rows_per_image": self.height},
+            (self.width, self.height, 1),
+        )
+        self._hud_key = key
+
+    def _advance_ocean_sim(self, enc, dt: float, center_x: float, center_z: float):
+        """Run Pass 0: GPU 64x64 3-Cascade IFFT + 2D Wave PDE + Persistent Foam & Wetness."""
+        dt = float(np.clip(dt, 0.0, 0.05))
+        self.sim_time += dt
+        self._recenter_sim_grid(center_x, center_z)
+
+        preset = SEA_PRESETS[self.sea_preset_idx]
+        # Update 64x64 GPU FFT field for current sim_time
+        clock_data = np.array([self.sim_time, preset["swell"], preset["chop"], preset["wind_factor"]], dtype=np.float32)
+        self.queue.write_buffer(self.fft_clock_buf, 0, clock_data.tobytes())
+
+        p = enc.begin_compute_pass()
+        p.set_pipeline(self.pipe_fft_rows)
+        p.set_bind_group(0, self.bg_fft_rows)
+        p.dispatch_workgroups(FFT_SIZE, 3)
+        p.end()
+
+        p = enc.begin_compute_pass()
+        p.set_pipeline(self.pipe_fft_cols)
+        p.set_bind_group(0, self.bg_fft_cols)
+        p.dispatch_workgroups(FFT_SIZE, 3)
+        p.end()
+
+        # Fixed-step 2D Wave PDE + Foam/Swash advection (capped at 3 substeps/frame for stability)
+        self.sim_accum = min(self.sim_accum + dt, DT * 3.0)
+        steps = int(self.sim_accum // DT)
+        if steps < 1:
+            steps = 1
+            step_dt = max(dt, 1e-3)
+        else:
+            self.sim_accum -= steps * DT
+            step_dt = DT
+
+        # Pack pending wave impulses + sand footprint stamps into GPU storage buffer
+        contact_count = min(len(self._pending_contacts), MAX_CONTACTS)
+        if contact_count > 0:
+            c_arr = np.zeros((contact_count, 8), dtype=np.float32)
+            for idx, item in enumerate(self._pending_contacts[:contact_count]):
+                cx, cz, rad, ix, iy, iz, is_fp = item
+                wsum = max(1.0, math.pi * (rad / DX) ** 2 / 3.0)
+                c_arr[idx] = (cx, cz, rad, 1.0 / wsum, ix, iy, iz, -1.0 if is_fp else self.sim_time)
+            self.queue.write_buffer(self.contacts_buf, 0, c_arr.tobytes())
+            self._pending_contacts.clear()
+
+        mass = DENSITY * (DX ** 2) * CONTACT_THICKNESS
+        courant_sq = min(0.24, (SPEED * step_dt / DX) ** 2)
+        bath_inv = 1.0 / (2.0 * BATH_HALF_SPAN)
+        params_arr = np.zeros(16, dtype=np.float32)
+        # First 4 values are i32 packed in bytes!
+        params_bytes = bytearray(64)
+        import struct
+        struct.pack_into(
+            "4i12f", params_bytes, 0,
+            int(self.sim_origin[0]), int(self.sim_origin[1]), N, contact_count,
+            DX, step_dt, courant_sq, mass,
+            float(self._bath_origin[0]), float(self._bath_origin[1]), bath_inv, bath_inv,
+            float(BATH_SIZE), float(BATH_SIZE), float(self.sim_time), float(preset["swell"]),
+        )
+        self.queue.write_buffer(self.sim_params_buf, 0, bytes(params_bytes))
+
+        wg = (N + 15) // 16
+        for s_i in range(steps):
+            if s_i > 0 and contact_count > 0:
+                # Apply impulses only on first substep
+                struct.pack_into("i", params_bytes, 12, 0)
+                self.queue.write_buffer(self.sim_params_buf, 0, bytes(params_bytes))
+
+            cp = enc.begin_compute_pass()
+            cp.set_pipeline(self.pipe_wave)
+            cp.set_bind_group(0, self.bg_wave[self.wave_phase])
+            cp.dispatch_workgroups(wg, wg)
+            cp.end()
+            self.wave_phase = 1 - self.wave_phase
+
+            cp = enc.begin_compute_pass()
+            cp.set_pipeline(self.pipe_foam)
+            cp.set_bind_group(0, self.bg_foam[(self.wave_phase, self.foam_phase)])
+            cp.dispatch_workgroups(wg, wg)
+            cp.end()
+            self.foam_phase = 1 - self.foam_phase
+
+    # ------------------------------------------------------------------
+    # M4 High-Precision World Parts Assembly (Upgrading Trees/Guns/Rocks/Fish)
+    # ------------------------------------------------------------------
+    def _assemble_hq_world_parts(self, game, eye_cam, sim_time, include_viewmodel, player_cam, swimming):
+        """Assemble world parts using M4 sculpted/Loop-subdivided mid-poly assets."""
+        parts = []
+        p_cam = player_cam if player_cam is not None else eye_cam
+        sub = self.subdiv_level
+
+        # 1. Architectural Coastal Stilt Cabin & Detailed Wooden Pier
+        cx, cz = game.cabin_pos
+        parts.extend(hq_cabin_parts(cx, cz, float(coastal_height(cx, cz)), game.door_open))
+        parts.extend(hq_pier_parts(game.pier_z))
+
+        plank_mat = Material(color=(0.56, 0.39, 0.23), roughness=0.76, texture="grain", texture_scale=5.0)
+        post_mat = Material(color=(0.35, 0.25, 0.16), roughness=0.84, texture="grain", texture_scale=3.0)
+
+        # 2. High-Detail Camp BBQ Grill, Fish-Prep Worktable, Dishes, Nautical Crate & Roofed Mission Board
+        gx, gz = game.grill_pos
+        gy = float(coastal_height(gx, gz))
+        parts.extend(hq_grill_parts(gx, gz, gy))
+        parts.extend(hq_worktable_parts(gx, gz, gy))
+        from .game import RECIPES
+        for rec_id, (fx, fy, fz) in game.cooked_props:
+            rec = next(r for r in RECIPES if r["id"] == rec_id)
+            parts.append(RenderPart(_cached("food_dish", lambda: cylinder(0.14, 0.09, 10)),
+                                    Material(color=rec["color"], metallic=0.25, roughness=0.28),
+                                    Transform((fx, fy, fz)), tag="food"))
+
+        ax, az = game.crate_pos
+        ay = float(coastal_height(ax, az))
+        parts.extend(hq_crate_parts(ax, az, ay))
+
+        bx, bz = game.board_pos
+        by = float(coastal_height(bx, bz))
+        parts.extend(hq_board_parts(bx, bz, by))
+
+        # 3. M4 Loop-Subdivided Eroded Coastal Rocks & Sea Stacks
+        rock_mat = Material(color=(0.48, 0.49, 0.50), roughness=0.86, texture="plain")
+        for rx, rz, rsc, ryaw, rvar in game.rocks:
+            if (rx - eye_cam.x) ** 2 + (rz - eye_cam.z) ** 2 > 75.0 ** 2:
+                continue
+            ry = float(coastal_height(rx, rz))
+            parts.append(RenderPart(
+                hq_rock_mesh(rvar, subdiv_level=sub), rock_mat,
+                Transform((rx, ry - 0.35, rz), (0, ryaw, 0), (rsc, rsc, rsc)), tag="rock",
+            ))
+
+        # 4. 100% Tropical Coastal Forest & Groves (Coconut Palms, Banana Palms, Inland Banyan, Ferns)
+        f_trunk, f_canopy = hq_broadleaf_meshes(subdiv_level=sub)
+        p_trunk, p_needles = hq_pine_meshes()  # Lush tropical banana / traveler's palm clump!
+        palm_trunk, palm_crown, palm_nuts = hq_palm_meshes(subdiv_level=sub)
+        bush_m = hq_bush_mesh()
+        bark_mat = Material(color=(0.40, 0.28, 0.18), roughness=0.88, texture="grain", texture_scale=4.0)
+        banana_stem_mat = Material(color=(0.24, 0.44, 0.18), roughness=0.52, texture="grain", texture_scale=5.0)
+        p_trunk_mat = Material(color=(0.54, 0.39, 0.25), roughness=0.84, texture="grain", texture_scale=5.0)
+        p_crown_mat = Material(color=(0.24, 0.58, 0.22), roughness=0.52, texture="stripes")
+        p_nut_mat = Material(color=(0.38, 0.25, 0.13), roughness=0.68)
+        # texture encodes botanical alpha-cutout card style on mat_kind=1:
+        #   plain(0) = dense 25-leaf tropical banyan cluster
+        #   checker(1) = glossy split tropical banana palm leaf
+        #   stripes(2) = 28-pair pinnate coconut palm / coastal sword fern frond
+        leaf_mat = Material(color=(0.20, 0.50, 0.18), roughness=0.60, texture="plain")
+        banana_leaf_mat = Material(color=(0.24, 0.58, 0.15), roughness=0.54, texture="checker")
+        bush_mat = Material(color=(0.24, 0.56, 0.21), roughness=0.60, texture="stripes")
+        for fx, fz, kind, fsc, fyaw in game.forest:
+            if (fx - eye_cam.x) ** 2 + (fz - eye_cam.z) ** 2 > 76.0 ** 2:
+                continue
+            fy = float(coastal_height(fx, fz))
+            tr = Transform((fx, fy - 0.12, fz), (0, fyaw, 0), (fsc, fsc, fsc))
+            if kind == "palm_grove":
+                parts.append(RenderPart(palm_trunk, p_trunk_mat, tr, tag="palm_trunk"))
+                parts.append(RenderPart(palm_crown, p_crown_mat, tr, tag="palm_crown"))
+                parts.append(RenderPart(palm_nuts, p_nut_mat, tr, tag="palm_trunk", cast_shadow=False))
+            elif kind == "broadleaf":
+                parts.append(RenderPart(f_trunk, bark_mat, tr, tag="forest_trunk"))
+                parts.append(RenderPart(f_canopy, leaf_mat, tr, tag="forest_canopy"))
+            elif kind == "pine":
+                parts.append(RenderPart(p_trunk, banana_stem_mat, tr, tag="forest_trunk"))
+                parts.append(RenderPart(p_needles, banana_leaf_mat, tr, tag="forest_needles"))
+            else:
+                parts.append(RenderPart(bush_m, bush_mat, tr, tag="bush", cast_shadow=False))
+
+        # 5. Scattered Upper-Beach Leaning Coconut Palms (kept well back from wet/mid beach!)
+        for px, pz, size in palms(eye_cam.x, eye_cam.z, 64):
+            if px > -14.0 or math.hypot(px - cx, pz - cz) < 5.6:
+                continue
+            py = float(coastal_height(px, pz))
+            sc = size / 11.2
+            yaw_deg = ((int(abs(px * 13 + pz * 7)) % 12) * 30)
+            tr = Transform((px, py - 0.15, pz), (0, yaw_deg, 0), (sc, sc, sc))
+            parts.append(RenderPart(palm_trunk, p_trunk_mat, tr, tag="palm_trunk"))
+            parts.append(RenderPart(palm_crown, p_crown_mat, tr, tag="palm_crown"))
+            parts.append(RenderPart(palm_nuts, p_nut_mat, tr, tag="palm_trunk", cast_shadow=False))
+
+        # 6. High-Precision Sculpted Underwater Coral Reefs (4 Tropical Species with Corallite PBR Shader!)
+        for rx, rz, rvar, rsc, ryaw, rcol in game.corals:
+            if (rx - eye_cam.x) ** 2 + (rz - eye_cam.z) ** 2 > 50.0 ** 2:
+                continue
+            ry = float(coastal_height(rx, rz))
+            parts.append(RenderPart(
+                hq_coral_mesh(rvar),
+                Material(color=rcol, roughness=0.66, texture="plain", texture_scale=float((rvar % 4) + 1)),
+                Transform((rx, ry - 0.05, rz), (0, ryaw, 0), (rsc, rsc, rsc)),
+                emissive=0.05, tag="coral", cast_shadow=False,
+            ))
+
+        # 7. M4 Anatomical 3D Tropical Reef Fish Schools (species ID passed via texture_scale for rich per-pixel patterns!)
+        species_ids = {
+            "butterflyfish": 1.0,
+            "mackerel": 2.0,
+            "silverside": 3.0,
+            "stingray": 4.0,
+            "moon_jelly": 5.0,
+        }
+        for fish in game.fish:
+            if not fish.alive:
+                continue
+            if (fish.x - eye_cam.x) ** 2 + (fish.z - eye_cam.z) ** 2 > 48.0 ** 2:
+                continue
+            info = SPECIES_INFO[fish.species]
+            wag_rate = 16.0 if fish.flee_timer > 0 else 7.5
+            wag = math.sin(sim_time * wag_rate + fish.phase) * (15.0 if fish.flee_timer > 0 else 8.0)
+            mat = Material(
+                color=info["color"], metallic=info["metallic"], roughness=info["roughness"],
+                texture="plain",
+                texture_scale=species_ids.get(fish.species, 3.0),
+            )
+            em = 0.16 if fish.species == "moon_jelly" else 0.0
+            parts.append(RenderPart(
+                hq_fish_mesh(fish.species, subdiv_level=sub), mat,
+                Transform((fish.x, fish.y, fish.z), (0.0, math.degrees(fish.yaw) + wag, 0.0)),
+                emissive=em, tag="fish", cast_shadow=(fish.y > -3.0),
+            ))
+
+        # 8. Airborne Leaping Fish (How to Fish shoot-bonus target!)
+        f = game.fishing
+        if f.state == "leaping" and not f.leap_shot:
+            info = SPECIES_INFO[f.hooked_species]
+            spin = f.timer * 320.0
+            parts.append(RenderPart(
+                hq_fish_mesh(f.hooked_species, subdiv_level=sub),
+                Material(
+                    color=info["color"], metallic=0.65, roughness=0.18,
+                    texture="plain", texture_scale=species_ids.get(f.hooked_species, 3.0),
+                ),
+                Transform((f.leap_x, f.leap_y, f.leap_z), (spin * 0.4, spin, 0.0), (1.45, 1.45, 1.45)),
+                emissive=0.35, tag="leaping_fish", cast_shadow=True,
+            ))
+
+        # 9. Active Projectiles & Splash/Bubble Particles
+        bolt_m = _cached("proj_bolt", lambda: _transform_mesh(cylinder(0.032, 0.55, 8), rot=(90, 0, 0)))
+        for p in game.projectiles:
+            pyaw = math.degrees(math.atan2(p.vx, p.vz))
+            ph = math.hypot(p.vx, p.vz) or 1e-4
+            ppitch = -math.degrees(math.atan2(p.vy, ph))
+            col = (0.35, 0.95, 1.0) if p.blast > 0 else (1.0, 0.85, 0.30)
+            parts.append(RenderPart(
+                bolt_m, Material(color=col, metallic=0.85, roughness=0.18),
+                Transform((p.x, p.y, p.z), (ppitch, pyaw, 0.0)),
+                emissive=0.85, tag="projectile", cast_shadow=False,
+            ))
+
+        drop_m = _cached("particle_sph", lambda: sphere(0.5, rings=4, segments=6))
+        for pt in game.particles:
+            s = pt.size * (1.0 - 0.5 * pt.age / pt.life)
+            parts.append(RenderPart(
+                drop_m, Material(color=pt.color, roughness=0.25),
+                Transform((pt.x, pt.y, pt.z), (0, 0, 0), (s, s, s)),
+                emissive=0.30, tag="particle", cast_shadow=False,
+            ))
+
+        # 10. M4 Enhanced Flexing 3D Fishing Rod (+ Line & Bobber) OR Detailed First-Person Weapon!
+        cy, sy = math.cos(p_cam.yaw), math.sin(p_cam.yaw)
+        cp, sp = math.cos(p_cam.pitch), math.sin(p_cam.pitch)
+        right = np.array([cy, 0.0, -sy], np.float32)
+        fwd = np.array([sy * cp, sp, cy * cp], np.float32)
+        up = np.array([-sy * sp, cp, -cy * sp], np.float32)
+
+        show_rod = (
+            (game.weapon == "rod" or f.state in ("casting", "waiting", "qte"))
+            and (not swimming or f.state != "idle")
+            and eye_cam.height > -0.20
+        )
+        if show_rod and game.enabled:
+            if include_viewmodel:
+                rod_origin = (np.array([eye_cam.x, eye_cam.height, eye_cam.z], np.float32)
+                              + right * 0.34 + up * (-0.34 + math.sin(sim_time * 2.5) * 0.01) + fwd * 0.52)
+            else:
+                h_fwd = np.array([sy, 0.0, cy], np.float32)
+                rod_origin = np.array([p_cam.x, p_cam.height - 0.35, p_cam.z], np.float32) + right * 0.20 + h_fwd * 0.42
+                fwd = h_fwd
+                up = np.array([0.0, 1.0, 0.0], np.float32)
+
+            cast_ang, bend = 0.25, 0.05
+            if f.state == "casting":
+                u = min(1.0, f.timer / 0.48)
+                cast_ang = 1.05 - 1.25 * u
+                bend = 0.30 * math.sin(u * math.pi)
+            elif f.state == "waiting":
+                cast_ang = 0.18 + 0.04 * math.sin(sim_time * 3.0)
+                bend = 0.14
+            elif f.state == "qte":
+                cast_ang = 0.28 + 0.38 * f.hand_pull
+                bend = 0.22 + 0.78 * f.tension
+
+            rod_parts, tip_pos = hq_fishing_rod_parts(rod_origin, right, up, fwd, bend=bend, cast_pitch=cast_ang)
+            if not include_viewmodel:
+                for rp in rod_parts:
+                    rp.tag = "fishing_rod_world"
+            parts.extend(rod_parts)
+
+            if f.state in ("casting", "waiting", "qte"):
+                bob_p = np.array([f.bob_x, f.bob_y, f.bob_z], np.float32)
+                parts.extend(build_fishing_line_parts(tip_pos, bob_p, tension=f.tension if f.state == "qte" else 0.25))
+                parts.append(RenderPart(
+                    _cached("bob_top", lambda: sphere(0.11, rings=6, segments=10)),
+                    Material(color=(0.95, 0.20, 0.18), roughness=0.22),
+                    Transform((f.bob_x, f.bob_y + 0.05, f.bob_z)), emissive=0.25, tag="bobber", cast_shadow=False,
+                ))
+                parts.append(RenderPart(
+                    _cached("bob_bot", lambda: sphere(0.10, rings=6, segments=10)),
+                    Material(color=(0.96, 0.96, 0.94), roughness=0.28),
+                    Transform((f.bob_x, f.bob_y - 0.04, f.bob_z)), emissive=0.10, tag="bobber", cast_shadow=False,
+                ))
+        elif include_viewmodel and game.enabled and game.weapon != "rod":
+            recoil_back = game.recoil * 0.14
+            bob_y = math.sin(sim_time * 3.0) * 0.012
+            origin = (np.array([eye_cam.x, eye_cam.height, eye_cam.z], np.float32)
+                      + right * 0.32 + up * (-0.30 + bob_y) + fwd * (0.66 - recoil_back))
+            pitch_deg = -math.degrees(eye_cam.pitch) - game.recoil * 8.0
+            yaw_deg = math.degrees(eye_cam.yaw)
+            for wm, wmat in hq_weapon_parts(game.weapon, subdiv_level=sub):
+                parts.append(RenderPart(
+                    wm, wmat,
+                    Transform((float(origin[0]), float(origin[1]), float(origin[2])),
+                              (pitch_deg, yaw_deg, 0.0), (0.56, 0.56, 0.56)),
+                    tag="viewmodel", cast_shadow=False,
+                ))
+
+        return parts
+
+    def _step_ambient_particles(self, dt: float, eye_cam, player_cam, cam_state, game):
+        """Advance & spawn 3D coastal surf spray, rock splashes, underwater bubbles & BBQ embers."""
+        dt = float(np.clip(dt, 0.0, 0.05))
+        rng = self._fx_rng
+        alive = []
+        for p in self._fx_particles:
+            p[7] += dt
+            if p[7] >= p[8]:
+                continue
+            kind = p[9]
+            if kind == 0:  # airborne water spray droplet
+                p[4] -= 5.8 * dt
+                if p[1] < -0.05:
+                    continue
+            elif kind == 1:  # underwater rising air bubble / sunlit mote
+                p[4] += 0.35 * dt
+                p[3] += math.sin(self.sim_time * 3.5 + p[0] * 4.0) * 0.25 * dt
+                if p[1] > -0.04:
+                    continue
+            else:  # rising BBQ grill ember
+                p[4] += 0.25 * dt
+                p[3] += math.sin(self.sim_time * 5.0 + p[2] * 6.0) * 0.35 * dt
+            p[0] += p[3] * dt
+            p[1] += p[4] * dt
+            p[2] += p[5] * dt
+            alive.append(p)
+        self._fx_particles = alive[-180:]
+
+        wind_f = SEA_PRESETS[self.sea_preset_idx]["wind_factor"]
+        # 1. Curved swash-zone breaking spray droplets + rock splashes
+        if eye_cam.height > -0.2:
+            # Fine effervescent surf spray bursting right along the curved advancing swash bore!
+            for _ in range(6 if wind_f >= 0.9 else 4):
+                sz = float(eye_cam.z + rng.uniform(-16.0, 16.0))
+                sh_x = float(tropical_shore_x(sz))
+                sx = sh_x + float(rng.uniform(-4.2, 2.2))
+                if (sx - eye_cam.x) ** 2 + (sz - eye_cam.z) ** 2 > 22.0 ** 2:
+                    continue
+                bed = float(coastal_height(sx, sz))
+                if -0.35 <= bed <= 0.34:
+                    self._fx_particles.append([
+                        sx, max(0.06, bed + 0.05), sz,
+                        float(rng.uniform(-1.3, 0.3)), float(rng.uniform(0.55, 1.65) * max(0.6, wind_f)), float(rng.uniform(-0.5, 0.5)),
+                        float(rng.uniform(0.024, 0.056)), 0.0, float(rng.uniform(0.32, 0.65)), 0,
+                    ])
+            # Splashes kicking off nearby sea-stacks & boulders standing in the waves
+            if game is not None:
+                for rx, rz, rsc, _, _ in game.rocks:
+                    if (rx - eye_cam.x) ** 2 + (rz - eye_cam.z) ** 2 < 26.0 ** 2 and float(coastal_height(rx, rz)) < 0.0:
+                        if rng.random() < 0.45:
+                            ang = float(rng.uniform(0.0, math.tau))
+                            rr = (1.35 + float(rng.uniform(0.0, 0.5))) * rsc
+                            self._fx_particles.append([
+                                rx + math.cos(ang) * rr, 0.08, rz + math.sin(ang) * rr,
+                                math.cos(ang) * float(rng.uniform(0.4, 1.3)), float(rng.uniform(0.9, 2.2) * max(0.65, wind_f)),
+                                math.sin(ang) * float(rng.uniform(0.4, 1.3)),
+                                float(rng.uniform(0.038, 0.075)), 0.0, float(rng.uniform(0.42, 0.78)), 0,
+                            ])
+            # Continuous wake droplets when player swims on water surface
+            if player_cam is not None and cam_state is not None and cam_state.locomotion == "swim" and cam_state.speed > 0.6:
+                for _ in range(2):
+                    self._fx_particles.append([
+                        player_cam.x + float(rng.uniform(-0.35, 0.35)), 0.06, player_cam.z + float(rng.uniform(-0.35, 0.35)),
+                        float(rng.uniform(-1.0, 1.0)), float(rng.uniform(0.9, 2.0)), float(rng.uniform(-1.0, 1.0)),
+                        float(rng.uniform(0.035, 0.065)), 0.0, float(rng.uniform(0.32, 0.58)), 0,
+                    ])
+        else:
+            # 2. Underwater rising air bubbles & suspended sunlit water micro-particles!
+            for _ in range(5):
+                bx = float(eye_cam.x + rng.uniform(-7.5, 7.5))
+                bz = float(eye_cam.z + rng.uniform(-7.5, 7.5))
+                bed = float(coastal_height(bx, bz))
+                if bed < -0.5:
+                    by = float(rng.uniform(max(bed + 0.15, eye_cam.height - 3.0), min(-0.15, eye_cam.height + 2.0)))
+                    self._fx_particles.append([
+                        bx, by, bz,
+                        float(rng.uniform(-0.15, 0.15)), float(rng.uniform(0.18, 0.62)), float(rng.uniform(-0.15, 0.15)),
+                        float(rng.uniform(0.018, 0.048)), 0.0, float(rng.uniform(1.1, 2.4)), 1,
+                    ])
+
+        # 3. Rising warm glowing embers above the camp BBQ grill
+        if game is not None:
+            gx, gz = game.grill_pos
+            if (gx - eye_cam.x) ** 2 + (gz - eye_cam.z) ** 2 < 24.0 ** 2 and rng.random() < 0.55:
+                gy = float(coastal_height(gx, gz)) + 0.88
+                self._fx_particles.append([
+                    gx + float(rng.uniform(-0.30, 0.30)), gy, gz + float(rng.uniform(-0.16, 0.16)),
+                    float(rng.uniform(-0.12, 0.12)), float(rng.uniform(0.45, 0.95)), float(rng.uniform(-0.12, 0.12)),
+                    float(rng.uniform(0.020, 0.042)), 0.0, float(rng.uniform(0.75, 1.45)), 2,
+                ])
+
+    def _build_batched_particles_mesh(self, entries) -> Mesh:
+        """Vectorized batching of N tiny 3D droplets/bubbles into ONE single GPU Mesh draw call."""
+        u = self._fx_unit
+        n = len(entries)
+        nv = len(u.positions)
+        nf = len(u.faces)
+        centers = np.array([[e[0], e[1], e[2]] for e in entries], dtype=np.float32)  # (N, 3)
+        scales = np.array([e[6] * (1.0 - 0.55 * (e[7] / max(e[8], 1e-4))) for e in entries], dtype=np.float32)
+        pos = (u.positions[None, :, :] * scales[:, None, None] + centers[:, None, :]).reshape(n * nv, 3)
+        nrm = np.broadcast_to(u.normals[None, :, :], (n, nv, 3)).reshape(n * nv, 3).copy()
+        uvs = np.broadcast_to(u.uvs[None, :, :], (n, nv, 2)).reshape(n * nv, 2).copy()
+        offsets = (np.arange(n, dtype=np.int32) * nv)[:, None, None]
+        fac = (u.faces[None, :, :] + offsets).reshape(n * nf, 3)
+        return Mesh(pos, nrm, uvs, fac)
+
+    def _inject_gameplay_contacts(self, player_cam, cam_state, game):
+        """Translate swimming wakes, bobber splashes, and gameplay ripples into PDE contacts."""
+        if player_cam is not None:
+            px, pz = float(player_cam.x), float(player_cam.z)
+            bed = float(coastal_height(px, pz))
+            if self._prev_player_xz is not None and bed < 0.08 and player_cam.height < 1.35:
+                dx = px - self._prev_player_xz[0]
+                dz = pz - self._prev_player_xz[1]
+                dist = math.hypot(dx, dz)
+                if dist > 0.015:
+                    # Continuous V-shaped swimming / wading wake!
+                    strength = -6.5 if (cam_state and cam_state.swim_blend > 0.35) else -3.8
+                    self.add_contact(px, pz, 0.52, (dx * 16.0, strength, dz * 16.0))
+            self._prev_player_xz = (px, pz)
+
+        if game is not None:
+            # Convert any new gameplay ripple events into genuine 2D wave PDE impulses
+            for r in game.ripples[-6:]:
+                rid = id(r)
+                if rid not in self._seen_ripples:
+                    self._seen_ripples.add(rid)
+                    self.add_contact(r.x, r.z, 0.58, (0.0, -14.0 * float(r.strength), 0.0))
+            if len(self._seen_ripples) > 128:
+                self._seen_ripples.clear()
+            # Bobber gentle periodic tug while fishing QTE is active
+            f = game.fishing
+            if f.state == "qte":
+                self.add_contact(f.bob_x, f.bob_z, 0.42, (0.0, -4.5 * (0.5 + f.tension), 0.0))
+
+    # ------------------------------------------------------------------
+    # Main Frame Render (to Swapchain or Offscreen Capture)
+    # ------------------------------------------------------------------
+    def render(self, camera, scene, game=None, dt: float = 1.0 / 60.0,
+               third_person: bool = False, cam_state=None,
+               highlight_selected: bool = False, show_light: bool = False,
+               target_view=None, copy_to_staging: bool = False):
+        """Execute the full 6-pass desktop high-precision Vulkan/OpenGL frame."""
+        if cam_state is not None and cam_state.initialized:
+            eye_cam = cam_state.eye_camera(camera)
+            show_char = cam_state.boom_blend > 0.14
+            show_vm = cam_state.boom_blend < 0.35
+        else:
+            eye_cam = camera
+            show_char = False
+            show_vm = not third_person
+
+        self._ensure_terrain_and_bathymetry(eye_cam)
+        self._inject_gameplay_contacts(camera, cam_state, game)
+        self._step_ambient_particles(dt, eye_cam, camera, cam_state, game)
+
+        # Snap clipmap center to 2.0m grid steps around player/eye so vertices never swim!
+        clip_cx = round(eye_cam.x / 2.0) * 2.0
+        clip_cz = round(eye_cam.z / 2.0) * 2.0
+
+        light = scene.light
+        sun = np.asarray(light.sun_direction, np.float32)
+        sn = float(np.linalg.norm(sun))
+        sun = sun / sn if sn > 1e-6 else np.array([0.42, 0.78, -0.46], np.float32)
+
+        fov_y = float(cam_state.fov_y) if cam_state is not None else 60.0
+        vp, inv_vp, right, up, fwd = reversed_z_view_proj(eye_cam, self.width, self.height, fov_y_deg=fov_y)
+        csm_near_ctr = np.array([eye_cam.x + fwd[0] * 7.5, 0.0, eye_cam.z + fwd[2] * 7.5], np.float32)
+        csm_far_ctr = np.array([eye_cam.x + fwd[0] * 26.0, 0.0, eye_cam.z + fwd[2] * 26.0], np.float32)
+        near_vp = csm_light_vp(sun, csm_near_ctr, extent=18.0)
+        far_vp = csm_light_vp(sun, csm_far_ctr, extent=90.0)
+
+        preset = SEA_PRESETS[self.sea_preset_idx]
+        csm_active = self.csm_enabled and getattr(light, "shadows", True)
+        bath_inv = 1.0 / (2.0 * BATH_HALF_SPAN)
+
+        # Step Pass 0 (Ocean FFT + 2D Wave PDE + Foam/Swash)
+        enc = self.device.create_command_encoder()
+        self._advance_ocean_sim(enc, dt, camera.x, camera.z)
+
+        # Upload FrameUniforms (464 bytes)
+        frame_data = np.concatenate([
+            vp.T.ravel(),
+            inv_vp.T.ravel(),
+            near_vp.T.ravel(),
+            far_vp.T.ravel(),
+            np.array([eye_cam.x, eye_cam.height, eye_cam.z, self.sim_time], np.float32),
+            np.array([sun[0], sun[1], sun[2], light.sun_intensity], np.float32),
+            np.array([light.position[0], light.position[1], light.position[2], light.intensity], np.float32),
+            np.array([light.color[0], light.color[1], light.color[2], light.ambient], np.float32),
+            np.array([right[0], right[1], right[2], self.width / float(self.height)], np.float32),
+            np.array([up[0], up[1], up[2], 0.14], np.float32),
+            np.array([fwd[0], fwd[1], fwd[2], 1.0 if eye_cam.height < -0.02 else 0.0], np.float32),
+            np.array([float(self.width), float(self.height), 1.0 if csm_active else 0.0, 1.0 if self.ssao_enabled else 0.0], np.float32),
+            np.array([1.0 if self.ssr_enabled else 0.0, 1.0 if self.caustics_enabled else 0.0,
+                      1.0 if self.foam_enabled else 0.0, 1.0 if self.aces_enabled else 0.0], np.float32),
+            np.array([float(self.sim_origin[0]), float(self.sim_origin[1]), DX, float(N)], np.float32),
+            np.array([float(self._bath_origin[0]), float(self._bath_origin[1]), bath_inv, bath_inv], np.float32),
+            np.array([float(BATH_SIZE), float(BATH_SIZE), preset["swell"], preset["wind_factor"]], np.float32),
+            np.array([clip_cx, clip_cz, 16.0, self.exposure], np.float32),
+            np.array([float(np.clip(self.ui_blur, 0.0, 1.0)), 0.0, 0.0, 0.0], np.float32),
+        ]).astype(np.float32)
+        self.queue.write_buffer(self.frame_buf, 0, frame_data.tobytes())
+
+        # Collect world & viewmodel draw calls
+        draws = []
+        vm_draws = []
+        slot = 0
+
+        def push_draw(mesh_gpu, model_mat, color, metallic=0.0, roughness=0.55,
+                      texture="plain", tex_scale=4.0, emissive=0.0, selected=False,
+                      is_terrain=False, mat_kind=0.0, wind_sway=0.0,
+                      cast_shadow=True, is_vm=False):
+            nonlocal slot
+            if slot >= MAX_DRAWS:
+                return
+            vbuf, ibuf, count, wbuf, wcount = mesh_gpu
+            row = self._obj_staging[slot]
+            row[:16] = model_mat.T.ravel()
+            row[16:20] = (color[0], color[1], color[2], emissive)
+            row[20:24] = (metallic, roughness, TEX_IDS.get(texture, 0.0), tex_scale)
+            row[24:28] = (1.0 if selected else 0.0, 1.0 if is_terrain else 0.0, mat_kind, wind_sway)
+            entry = (slot, vbuf, ibuf, count, wbuf, wcount, cast_shadow)
+            if is_vm:
+                vm_draws.append(entry)
+            else:
+                draws.append(entry)
+            slot += 1
+
+        ident = np.eye(4, dtype=np.float32)
+        # Slot 0: Adaptive High-Precision Beach & Seabed Terrain
+        push_draw(self._terrain_gpu, ident, (0.78, 0.70, 0.50), roughness=0.85, is_terrain=True, cast_shadow=False)
+
+        # User-created Scene Objects (with live Loop Subdivision demo support on primitives!)
+        for i, obj in enumerate(scene.objects):
+            mesh = obj.mesh
+            if self.subdiv_level > 0 and obj.primitive in ("cube", "sphere", "cylinder", "cone", "prism", "frustum"):
+                ck = (id(mesh), self.subdiv_level)
+                sm = self._subdiv_scene_cache.get(ck)
+                if sm is None:
+                    sm = loop_subdivide(mesh, levels=self.subdiv_level, crease_angle_deg=180.0 if obj.primitive == "sphere" else 72.0)
+                    self._subdiv_scene_cache[ck] = sm
+                mesh = sm
+            mgpu = self._upload_mesh(mesh)
+            mat = obj.material
+            push_draw(
+                mgpu, obj.transform.matrix(), mat.color,
+                metallic=mat.metallic, roughness=mat.roughness,
+                texture=mat.texture, tex_scale=mat.texture_scale,
+                selected=(highlight_selected and i == scene.selected),
+                mat_kind=5.0 if obj.primitive in ("obj", "nurbs") else 0.0,
+                cast_shadow=True,
+            )
+
+        # Articulated 3D Fisherman / Diver Character
+        if show_char and cam_state is not None:
+            f_state = game.fishing.state if game is not None else "idle"
+            f_tens = game.fishing.tension if game is not None else 0.0
+            for part in build_character_parts(camera, cam_state, self.sim_time, f_state, f_tens):
+                mgpu = self._upload_mesh(part.mesh)
+                mat = part.material
+                push_draw(
+                    mgpu, part.transform.matrix(), mat.color,
+                    metallic=mat.metallic, roughness=mat.roughness,
+                    texture=mat.texture, tex_scale=mat.texture_scale,
+                    emissive=part.emissive, cast_shadow=part.cast_shadow,
+                )
+
+        # M4 High-Precision Coastal World & Gameplay Props
+        if game is not None:
+            is_swim = cam_state is not None and cam_state.swim_blend > 0.4
+            parts = self._assemble_hq_world_parts(game, eye_cam, self.sim_time, show_vm, camera, is_swim)
+            for part in parts:
+                mgpu = self._upload_mesh(part.mesh)
+                mat = part.material
+                mk, sway = _mat_kind_and_sway(part.tag)
+                is_vm = part.tag in ("viewmodel", "fishing_rod")
+                push_draw(
+                    mgpu, part.transform.matrix(), mat.color,
+                    metallic=mat.metallic, roughness=mat.roughness,
+                    texture=mat.texture, tex_scale=mat.texture_scale,
+                    emissive=part.emissive, mat_kind=mk, wind_sway=sway,
+                    cast_shadow=part.cast_shadow and not is_vm, is_vm=is_vm,
+                )
+
+        if show_light:
+            mgpu = self._upload_mesh(self._lamp_mesh)
+            push_draw(mgpu, Transform(light.position).matrix(), light.color,
+                      emissive=1.5, cast_shadow=False)
+
+        # Batched 3D Water Spray Droplets, Underwater Bubbles & Grill Embers (only 1-2 draw calls!)
+        spray_pts = [p for p in self._fx_particles if p[9] in (0, 1)]
+        if spray_pts:
+            smesh = self._build_batched_particles_mesh(spray_pts)
+            sgpu = self._upload_mesh(smesh, key="__batch_spray__", force=True)
+            is_uw = eye_cam.height < -0.10
+            push_draw(
+                sgpu, ident,
+                (0.76, 0.96, 1.0) if is_uw else (0.92, 0.98, 1.0),
+                metallic=0.05, roughness=0.14,
+                emissive=0.45 if is_uw else 0.35, cast_shadow=False,
+            )
+        ember_pts = [p for p in self._fx_particles if p[9] == 2]
+        if ember_pts:
+            emesh = self._build_batched_particles_mesh(ember_pts)
+            egpu = self._upload_mesh(emesh, key="__batch_ember__", force=True)
+            push_draw(egpu, ident, (1.0, 0.48, 0.12), roughness=0.35, emissive=1.85, cast_shadow=False)
+
+        self.queue.write_buffer(self.obj_buf, 0, self._obj_staging[:slot].tobytes())
+
+        # Pass 1: Dual-Cascade CSM Soft Shadows
+        if csm_active:
+            for csm_pipe, csm_view in ((self.pipe_csm_near, self.csm_near_view),
+                                       (self.pipe_csm_far, self.csm_far_view)):
+                sp = enc.begin_render_pass(
+                    color_attachments=[],
+                    depth_stencil_attachment={
+                        "view": csm_view, "depth_load_op": "clear",
+                        "depth_store_op": "store", "depth_clear_value": 1.0,
+                    },
+                )
+                sp.set_pipeline(csm_pipe)
+                sp.set_bind_group(0, self.bg_csm0)
+                for s, vb, ib, cnt, _wb, _wc, cast_sh in draws:
+                    if not cast_sh:
+                        continue
+                    sp.set_bind_group(1, self.bg_obj, [s * OBJ_STRIDE])
+                    sp.set_vertex_buffer(0, vb)
+                    sp.set_index_buffer(ib, "uint32")
+                    sp.draw_indexed(cnt)
+                sp.end()
+
+        # Pass 2: 4x MSAA Opaque HDR + G-Buffer (Sky + Sand/Seabed + World)
+        # Keep hdr_msaa & depth_msaa stored, while resolving 1x opaque_color & opaque_gbuf!
+        op = enc.begin_render_pass(
+            color_attachments=[
+                {"view": self.hdr_msaa_view, "resolve_target": self.opaque_color_view,
+                 "load_op": "clear", "store_op": "store", "clear_value": (0.0, 0.0, 0.0, 1.0)},
+                {"view": self.gbuf_msaa_view, "resolve_target": self.opaque_gbuf_view,
+                 "load_op": "clear", "store_op": "discard", "clear_value": (0.0, 1.0, 0.0, 600.0)},
+            ],
+            depth_stencil_attachment={
+                "view": self.depth_msaa_view, "depth_load_op": "clear",
+                "depth_store_op": "store", "depth_clear_value": 0.0,
+            },
+        )
+        bg_w0 = self.bg_world0[self.foam_phase]
+        op.set_pipeline(self.pipe_sky)
+        op.set_bind_group(0, bg_w0)
+        op.draw(3)
+
+        op.set_pipeline(self.pipe_opaque_wire if self.wireframe else self.pipe_opaque)
+        op.set_bind_group(0, bg_w0)
+        for s, vb, ib, cnt, wb, wcnt, _ in draws:
+            op.set_bind_group(1, self.bg_obj, [s * OBJ_STRIDE])
+            op.set_vertex_buffer(0, vb)
+            if self.wireframe:
+                op.set_index_buffer(wb, "uint32")
+                op.draw_indexed(wcnt)
+            else:
+                op.set_index_buffer(ib, "uint32")
+                op.draw_indexed(cnt)
+        op.end()
+
+        # Pass 3: Half-Res SSAO + Depth-Aware Bilateral Blur + Apply onto 1x opaque_color
+        if self.ssao_enabled:
+            p3a = enc.begin_render_pass(
+                color_attachments=[{"view": self.ssao_raw_view, "load_op": "clear", "store_op": "store", "clear_value": (1, 1, 1, 1)}]
+            )
+            p3a.set_pipeline(self.pipe_ssao)
+            p3a.set_bind_group(0, self.bg_ssao)
+            p3a.draw(3)
+            p3a.end()
+
+            p3b = enc.begin_render_pass(
+                color_attachments=[{"view": self.ssao_blur_view, "load_op": "clear", "store_op": "store", "clear_value": (1, 1, 1, 1)}]
+            )
+            p3b.set_pipeline(self.pipe_ssao_blur)
+            p3b.set_bind_group(0, self.bg_ssao_blur)
+            p3b.draw(3)
+            p3b.end()
+
+            # Ground underwater & refracted opaque scene with SSAO before water refracts it!
+            p3c = enc.begin_render_pass(
+                color_attachments=[{"view": self.opaque_color_view, "load_op": "load", "store_op": "store"}]
+            )
+            p3c.set_pipeline(self.pipe_ao_apply_1x)
+            p3c.set_bind_group(0, self.bg_ao_apply_1x)
+            p3c.draw(3)
+            p3c.end()
+
+        # Pass 4a: Apply SSAO to 4x MSAA HDR + Draw Physical Optical Ocean Clipmap (4x MSAA Reversed-Z)
+        has_vm = len(vm_draws) > 0
+        w_attach = {
+            "view": self.hdr_msaa_view,
+            "load_op": "load",
+            "store_op": "store" if has_vm else "discard",
+        }
+        if not has_vm:
+            w_attach["resolve_target"] = self.scene_hdr_view
+        p4 = enc.begin_render_pass(
+            color_attachments=[w_attach],
+            depth_stencil_attachment={
+                "view": self.depth_msaa_view, "depth_load_op": "load",
+                "depth_store_op": "discard",
+            },
+        )
+        if self.ssao_enabled:
+            p4.set_pipeline(self.pipe_ao_apply_4x)
+            p4.set_bind_group(0, self.bg_ao_apply_4x)
+            p4.draw(3)
+
+        p4.set_pipeline(self.pipe_water_wire if self.wireframe else self.pipe_water)
+        p4.set_bind_group(0, self.bg_water[(self.wave_phase, self.foam_phase)])
+        if self.wireframe:
+            p4.set_index_buffer(self.clip_wire_buf, "uint32")
+            p4.draw_indexed(self.clip_wire_count)
+        else:
+            p4.set_index_buffer(self.clip_idx_buf, "uint32")
+            p4.draw_indexed(self.clip_idx_count)
+        p4.end()
+
+        # Pass 4b: Crisp First-Person Viewmodel (Held Gun / Fishing Rod) -> Resolve to scene_hdr
+        if has_vm:
+            p4b = enc.begin_render_pass(
+                color_attachments=[
+                    {"view": self.hdr_msaa_view, "resolve_target": self.scene_hdr_view,
+                     "load_op": "load", "store_op": "discard"},
+                    {"view": self.gbuf_msaa_view, "load_op": "clear", "store_op": "discard",
+                     "clear_value": (0.0, 1.0, 0.0, 600.0)},
+                ],
+                depth_stencil_attachment={
+                    "view": self.depth_msaa_view, "depth_load_op": "clear",
+                    "depth_store_op": "discard", "depth_clear_value": 0.0,
+                },
+            )
+            p4b.set_pipeline(self.pipe_viewmodel)
+            p4b.set_bind_group(0, bg_w0)
+            for s, vb, ib, cnt, _wb, _wc, _ in vm_draws:
+                p4b.set_bind_group(1, self.bg_obj, [s * OBJ_STRIDE])
+                p4b.set_vertex_buffer(0, vb)
+                p4b.set_index_buffer(ib, "uint32")
+                p4b.draw_indexed(cnt)
+            p4b.end()
+
+        # Pass 5: HDR Bright-Pass Solar Bloom + ACES Filmic Tone Mapping + HUD Overlay
+        out_view = target_view
+        if out_view is None:
+            if self.context is not None:
+                out_view = self.context.get_current_texture().create_view()
+            else:
+                out_view = self.offscreen_view
+        p5 = enc.begin_render_pass(
+            color_attachments=[{"view": out_view, "load_op": "clear", "store_op": "store", "clear_value": (0, 0, 0, 1)}]
+        )
+        p5.set_pipeline(self.pipe_post)
+        p5.set_bind_group(0, self.bg_post)
+        p5.draw(3)
+        p5.end()
+
+        if copy_to_staging:
+            enc.copy_texture_to_buffer(
+                {"texture": self.offscreen_tex, "origin": (0, 0, 0)},
+                {"buffer": self._rb_buf, "offset": 0, "bytes_per_row": self._rb_stride, "rows_per_image": self.height},
+                (self.width, self.height, 1),
+            )
+
+        self.queue.submit([enc.finish()])
+
+    def render_rgba_array(self, camera, scene, game=None, dt: float = 1.0 / 60.0, **kwargs) -> np.ndarray:
+        """Render one frame on GPU and return contiguous (H, W, 4) uint8 RGBA array."""
+        self.render(camera, scene, game=game, dt=dt,
+                    target_view=self.offscreen_view, copy_to_staging=True, **kwargs)
+        self._rb_buf.map_sync(wgpu.MapMode.READ)
+        try:
+            mv = self._rb_buf.read_mapped()
+            raw = np.frombuffer(mv, dtype=np.uint8).reshape(self.height, self._rb_stride)
+            rgba = np.ascontiguousarray(raw[:, :self.width * 4].reshape(self.height, self.width, 4))
+        finally:
+            self._rb_buf.unmap()
+        if self.surface_format.startswith("bgra"):
+            rgba = np.ascontiguousarray(rgba[:, :, [2, 1, 0, 3]])
+        return rgba
+
+    def render_to_pil(self, camera, scene, game=None, dt: float = 1.0 / 60.0, **kwargs) -> Image.Image:
+        """Render one frame to offscreen texture and return an RGB PIL Image (screenshots/tests)."""
+        rgba = self.render_rgba_array(camera, scene, game=game, dt=dt, **kwargs)
+        return Image.fromarray(rgba[:, :, :3].copy(), mode="RGB")

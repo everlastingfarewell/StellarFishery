@@ -400,13 +400,47 @@ class App:
         self.game.cycle_weapon(self._now or time.monotonic(), delta=delta)
 
     def adjust_zoom(self, delta):
-        if self.ocean.third_person:
-            self.cam_state.boom_distance = float(
-                np.clip(self.cam_state.boom_distance - delta * 0.6, 2.0, 7.0)
-            )
-            self.note(f"视角距离: {self.cam_state.boom_distance:.1f}m")
-        else:
-            self.dolly(delta * 1.0)
+        """Character-centric smooth zoom: 3rd-person orbit (8.5m..1.5m) <-> 1st-person (60..28 deg FOV).
+
+        Never teleports the character's feet; scrolling down pulls back into 3rd-person around the
+        character, and scrolling up zooms smoothly into 1st-person and then optical eye-zoom.
+        """
+        cs = self.cam_state
+        if delta > 0:
+            # Zoom IN (scroll up)
+            if self.ocean.third_person:
+                new_d = cs.boom_distance - delta * 0.75
+                if new_d < 1.45:
+                    self.ocean.third_person = False
+                    self.moving_ocean.third_person = False
+                    cs.boom_distance = 1.9
+                    cs.target_fov = 60.0
+                    self.note("第一人称视角 (继续前滚可拉近焦距)")
+                else:
+                    cs.boom_distance = float(np.clip(new_d, 1.45, 8.5))
+                    self.note(f"人物视距: {cs.boom_distance:.1f}m")
+            else:
+                cs.target_fov = float(np.clip(cs.target_fov - delta * 6.5, 28.0, 60.0))
+                self.note(f"第一人称变焦: {60.0 / cs.target_fov:.1f}x")
+        elif delta < 0:
+            # Zoom OUT (scroll down)
+            if not self.ocean.third_person:
+                if cs.target_fov < 59.5:
+                    cs.target_fov = float(np.clip(cs.target_fov - delta * 6.5, 28.0, 60.0))
+                    if cs.target_fov >= 59.5:
+                        cs.target_fov = 60.0
+                        self.note("第一人称标准视角 (继续后滚切第三人称)")
+                    else:
+                        self.note(f"第一人称变焦: {60.0 / cs.target_fov:.1f}x")
+                else:
+                    self.ocean.third_person = True
+                    self.moving_ocean.third_person = True
+                    cs.boom_distance = 2.2
+                    cs._cur_boom_dist = 1.8
+                    self.note("第三人称人物视角 (2.2m)")
+            else:
+                cs.boom_distance = float(np.clip(cs.boom_distance - delta * 0.75, 1.45, 8.5))
+                self.note(f"人物视距: {cs.boom_distance:.1f}m")
 
     def choose_recipe_cook(self):
         options = [

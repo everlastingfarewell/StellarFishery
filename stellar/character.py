@@ -72,12 +72,16 @@ def _fin_mesh():
 class SmoothCameraState:
     """Spring-smoothed first/third person camera transition & locomotion tracker."""
     boom_blend: float = 0.0          # 0 = first-person, 1 = third-person
-    boom_distance: float = 3.6       # adjustable with D-pad up/down!
+    boom_distance: float = 3.6       # target 3rd-person orbit distance around character (1.5..8.5m)
+    _cur_boom_dist: float = 3.6      # spring-smoothed orbit distance
+    target_fov: float = 60.0         # target vertical FOV in degrees (28..60 for 1st-person optical zoom)
+    fov_y: float = 60.0              # spring-smoothed vertical FOV
     swim_blend: float = 0.0          # 0 = upright walk, 1 = horizontal swim
     locomotion: str = "walk"         # walk | swim | dive
     walk_phase: float = 0.0
     speed: float = 0.0
     facing_yaw: float = 0.0
+    swim_pitch: float = 0.0          # radians: + = head angled UP, - = head angled DOWN
     turn_rate: float = 0.0
     boom_yaw: float = 0.0
     eye_x: float = 0.0
@@ -87,10 +91,11 @@ class SmoothCameraState:
     initialized: bool = False
 
     def update(self, player_cam, third_person, dt, bottom_fn, move_dx, move_dz,
-               aim_lock=False):
+               aim_lock=False, move_dy=0.0, swim_input_pitch=None):
         dt = min(max(dt, 0.0), 0.1)
         move_dist = math.hypot(move_dx, move_dz)
-        speed = move_dist / max(dt, 1e-4)
+        move_dist_3d = math.sqrt(move_dx * move_dx + move_dy * move_dy + move_dz * move_dz)
+        speed = move_dist_3d / max(dt, 1e-4)
         self.speed = self.speed + (speed - self.speed) * min(1.0, dt * 12.0)
 
         # Determine walk vs auto-swim vs dive based on actual water depth!
@@ -107,21 +112,31 @@ class SmoothCameraState:
         self.swim_blend += (target_swim - self.swim_blend) * min(1.0, dt * 7.5)
 
         if self.speed > 0.15:
-            rate = 9.0 if self.locomotion == "walk" else 7.0
+            rate = 9.0 if self.locomotion == "walk" else 7.5
             self.walk_phase = (self.walk_phase + dt * rate) % math.tau
         else:
             if self.locomotion in ("swim", "dive"):
                 self.walk_phase = (self.walk_phase + dt * 2.8) % math.tau
 
-        # Character body turns smoothly toward actual 360-degree movement direction
-        # when walking/swimming in 3rd person (or faces camera yaw when fishing/aiming)!
+        # Character body turns smoothly toward actual 3D movement direction (yaw + pitch in water!)
         if third_person and not aim_lock and move_dist > 0.005:
             target_yaw = math.atan2(move_dx, move_dz)
         else:
             target_yaw = player_cam.yaw
 
+        if self.locomotion in ("swim", "dive"):
+            if swim_input_pitch is not None:
+                target_pitch = float(np.clip(swim_input_pitch, -1.05, 1.05))
+            elif move_dist_3d > 0.006:
+                target_pitch = float(np.clip(math.atan2(move_dy, max(move_dist, 1e-4)), -1.05, 1.05))
+            else:
+                target_pitch = 0.16  # gentle relaxed head-up tread when stationary in water
+        else:
+            target_pitch = 0.0
+
         if not self.initialized:
             self.facing_yaw = target_yaw
+            self.swim_pitch = target_pitch
             self.boom_yaw = player_cam.yaw
             self.turn_rate = 0.0
         else:
@@ -129,30 +144,37 @@ class SmoothCameraState:
             turn_step = diff * min(1.0, dt * 12.0)
             self.facing_yaw = (self.facing_yaw + turn_step + math.pi) % math.tau - math.pi
             self.turn_rate = float(np.clip(diff, -1.5, 1.5))
+            self.swim_pitch += (target_pitch - self.swim_pitch) * min(1.0, dt * 10.0)
 
             b_diff = (player_cam.yaw - self.boom_yaw + math.pi) % math.tau - math.pi
             self.boom_yaw = (self.boom_yaw + b_diff * (1.0 - math.exp(-15.0 * dt)) + math.pi) % math.tau - math.pi
 
-        # Smooth exponential transition between 1st-person and 3rd-person!
+        # Smooth exponential transition between 1st-person and 3rd-person + smooth boom distance & FOV zoom!
         target_boom = 1.0 if third_person else 0.0
-        self.boom_blend += (target_boom - self.boom_blend) * (1.0 - math.exp(-9.0 * dt))
+        self.boom_blend += (target_boom - self.boom_blend) * (1.0 - math.exp(-9.5 * dt))
         if abs(self.boom_blend - target_boom) < 0.002:
             self.boom_blend = target_boom
+        self._cur_boom_dist += (self.boom_distance - self._cur_boom_dist) * (1.0 - math.exp(-13.0 * dt))
+        desired_fov = 60.0 if third_person else self.target_fov
+        self.fov_y += (desired_fov - self.fov_y) * (1.0 - math.exp(-13.0 * dt))
 
-        # Compute desired eye camera position with responsive smoothed boom yaw
+        # Compute desired eye camera position using true 3D spherical orbit boom so pitching UP/DOWN
+        # while swimming keeps the character dead-center in 3rd-person view!
         sy, cy = math.sin(self.boom_yaw), math.cos(self.boom_yaw)
-        dist = self.boom_distance * self.boom_blend
-        lift = (1.15 - 0.35 * self.swim_blend) * self.boom_blend
-        pitch_off = -0.14 * self.boom_blend
+        dist = self._cur_boom_dist * self.boom_blend
+        pitch_off = -0.10 * self.boom_blend * (1.0 - self.swim_blend)
+        tp = float(np.clip(player_cam.pitch + pitch_off, -1.18, 1.18))
+        cp_orb, sp_orb = math.cos(tp), math.sin(tp)
+        # Pivot slightly above pelvis when walking, right at swimmer center when swimming
+        pivot_lift = (0.35 * (1.0 - self.swim_blend) - 0.15 * self.swim_blend) * self.boom_blend
 
         bob = math.sin(self.walk_phase * 2.0) * 0.03 * min(1.0, self.speed / 4.0) * (1.0 - self.boom_blend)
 
-        tx = player_cam.x - dist * sy
-        tz = player_cam.z - dist * cy
-        ty = player_cam.height + lift + bob
-        cam_floor = float(bottom_fn(tx, tz)) + 0.45
+        tx = player_cam.x - dist * sy * cp_orb
+        tz = player_cam.z - dist * cy * cp_orb
+        ty = player_cam.height + pivot_lift - dist * sp_orb + bob
+        cam_floor = float(bottom_fn(tx, tz)) + 0.42
         ty = max(ty, cam_floor)
-        tp = float(np.clip(player_cam.pitch + pitch_off, -1.2, 1.2))
 
         if not self.initialized:
             self.eye_x, self.eye_y, self.eye_z, self.eye_pitch = tx, ty, tz, tp
@@ -201,7 +223,9 @@ def build_character_parts(player_cam, cam_state: SmoothCameraState, sim_time: fl
     # In swim mode: body floats horizontally near waterline / dive height
     bob = math.sin(phase * 2.0) * 0.04 * moving * (1.0 - swim_t) + math.sin(sim_time * 3.0) * 0.05 * swim_t
     pelvis_y = player_cam.height - 0.82 + 0.38 * swim_t + bob
-    body_pitch = 72.0 * swim_t  # tilt forward 72 deg into horizontal swimming!
+    # In water: head pitches UP when swimming upward (swim_pitch > 0) and DOWN when diving (swim_pitch < 0)!
+    swim_body_deg = float(np.clip(82.0 - math.degrees(cam_state.swim_pitch), 28.0, 140.0))
+    body_pitch = swim_body_deg * swim_t
     if fishing_state == "qte":
         body_pitch -= 12.0 * fishing_tension  # lean back pulling the rod!
     # Subtle banking roll while turning in water
@@ -231,8 +255,8 @@ def build_character_parts(player_cam, cam_state: SmoothCameraState, sim_time: fl
     else:
         add(_backpack_mesh(), pack_mat, _compose_mat(torso_m, (0.0, 0.02, -0.22)))
 
-    # Neck & Head (pitch counter-tilts when swimming so character looks forward!)
-    head_pitch = -52.0 * swim_t
+    # Neck & Head (pitch aligns head cleanly along 3D swim direction!)
+    head_pitch = (-42.0 + math.degrees(cam_state.swim_pitch) * 0.25) * swim_t
     head_m = _compose_mat(torso_m, (0.0, 0.44, 0.0), rot=(head_pitch, 0.0, 0.0))
     add(_cached("char_neck", lambda: cylinder(0.08, 0.14, 8)), skin, _compose_mat(torso_m, (0.0, 0.28, 0.0)))
     add(_head_mesh(), skin, head_m)
