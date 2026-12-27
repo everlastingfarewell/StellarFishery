@@ -70,6 +70,18 @@ fn reconstruct_world(uv: vec2<f32>, linear_z: f32) -> vec3<f32> {
     return frame.eye_time.xyz + ray_dir * (linear_z / cos_fwd);
 }
 
+fn safe_normalize3(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let l2 = dot(v, v);
+    if (l2 > 1e-8) {
+        return v * inverseSqrt(l2);
+    }
+    return fallback;
+}
+
+fn sanitize_rgb(c: vec3<f32>) -> vec3<f32> {
+    return select(vec3<f32>(0.0), clamp(c, vec3<f32>(0.0), vec3<f32>(32.0)), all(c == c));
+}
+
 @fragment
 fn ssao_fs(in: FsOut) -> @location(0) vec4<f32> {
     if (frame.screen_flags.w < 0.5) {
@@ -77,15 +89,16 @@ fn ssao_fs(in: FsOut) -> @location(0) vec4<f32> {
     }
     let g = textureSampleLevel(gbuf_tex, samp, in.uv, 0.0);
     let z0 = g.w;
-    if (z0 > 180.0 || z0 < 0.1) {
+    // Guard MSAA-resolved opposing normals (which average to ~0 -> normalize(0) = NaN!)
+    if (z0 > 180.0 || z0 < 0.1 || !(z0 == z0) || dot(g.xyz, g.xyz) < 1e-4) {
         return vec4<f32>(1.0);
     }
-    let N = normalize(g.xyz);
+    let N = safe_normalize3(g.xyz, vec3<f32>(0.0, 1.0, 0.0));
     let P = reconstruct_world(in.uv, z0);
 
     // Per-pixel tangent basis rotated by interleaved gradient noise
-    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(N.y) > 0.92);
-    let T0 = normalize(cross(up_ref, N));
+    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(N.y) > 0.90);
+    let T0 = safe_normalize3(cross(up_ref, N), vec3<f32>(1.0, 0.0, 0.0));
     let B0 = cross(N, T0);
     let ang = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
     let ca = cos(ang);
@@ -95,6 +108,7 @@ fn ssao_fs(in: FsOut) -> @location(0) vec4<f32> {
 
     let radius = clamp(0.65 + z0 * 0.035, 0.55, 2.2);
     var occ = 0.0;
+    var sky_hits = 0.0;
     for (var i = 0; i < 16; i = i + 1) {
         let k = SSAO_KERNEL[i];
         let sp = P + (T * k.x + B * k.y + N * k.z) * radius;
@@ -107,18 +121,25 @@ fn ssao_fs(in: FsOut) -> @location(0) vec4<f32> {
             continue;
         }
         let sz = textureSampleLevel(gbuf_tex, samp, suv, 0.0).w;
+        if (sz > 350.0) {
+            sky_hits += 1.0;
+            continue;
+        }
         let dz = clip.w - sz;
         if (dz > 0.045 && dz < radius * 2.2) {
             let range_w = smoothstep(radius * 2.2, 0.045, dz);
             occ += range_w;
         }
     }
-    let ao = clamp(1.0 - (occ / 16.0) * 0.85, 0.28, 1.0);
-    return vec4<f32>(ao, ao, ao, 1.0);
+    // Relax half-res SSAO on sky-framed thin canopy silhouettes -> zero grainy dark halos around sky-through-leaves!
+    let sky_relax = 1.0 - smoothstep(3.0, 8.0, sky_hits) * 0.78;
+    let ao = clamp(1.0 - (occ / 16.0) * 0.85 * sky_relax, 0.30, 1.0);
+    let safe_ao = select(1.0, ao, ao == ao);
+    return vec4<f32>(safe_ao, safe_ao, safe_ao, 1.0);
 }
 
 // ---------------------------------------------------------------------------
-// Pass 3b: Depth-Aware Bilateral Blur of SSAO
+// Pass 3b: Fast 3x3 Depth-Aware Bilateral Blur of SSAO (2.7x faster than 5x5!)
 // ---------------------------------------------------------------------------
 @group(0) @binding(3) var ssao_raw_tex: texture_2d<f32>;
 
@@ -131,20 +152,22 @@ fn ssao_blur_fs(in: FsOut) -> @location(0) vec4<f32> {
     let z0 = textureSampleLevel(gbuf_tex, samp, in.uv, 0.0).w;
     var sum = 0.0;
     var wsum = 0.0;
-    for (var dy = -2; dy <= 2; dy = dy + 1) {
-        for (var dx = -2; dx <= 2; dx = dx + 1) {
-            let suv = clamp(in.uv + vec2<f32>(f32(dx), f32(dy)) * texel, vec2<f32>(0.001), vec2<f32>(0.999));
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let suv = clamp(in.uv + vec2<f32>(f32(dx), f32(dy)) * texel * 1.35, vec2<f32>(0.001), vec2<f32>(0.999));
             let s_ao = textureSampleLevel(ssao_raw_tex, samp, suv, 0.0).r;
             let sz = textureSampleLevel(gbuf_tex, samp, suv, 0.0).w;
-            let spatial = exp(-f32(dx * dx + dy * dy) * 0.22);
+            let valid = (s_ao == s_ao) && (sz == sz);
+            let spatial = exp(-f32(dx * dx + dy * dy) * 0.35);
             let depth_w = exp(-abs(sz - z0) / max(0.35 + z0 * 0.08, 0.25));
-            let w = spatial * depth_w;
-            sum += s_ao * w;
+            let w = select(0.0, spatial * depth_w, valid);
+            sum += select(0.0, s_ao, valid) * w;
             wsum += w;
         }
     }
     let ao = clamp(sum / max(wsum, 1e-4), 0.30, 1.0);
-    return vec4<f32>(ao, ao, ao, 1.0);
+    let safe_ao = select(1.0, ao, ao == ao);
+    return vec4<f32>(safe_ao, safe_ao, safe_ao, 1.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -179,7 +202,7 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn post_fs(in: FsOut) -> @location(0) vec4<f32> {
-    var hdr = textureSampleLevel(hdr_scene, samp, in.uv, 0.0).rgb;
+    var hdr = sanitize_rgb(textureSampleLevel(hdr_scene, samp, in.uv, 0.0).rgb);
 
     // Frosted-glass GPU backdrop blur when Help modal is active (3-ring 24-tap Gaussian disk)
     let blur_t = clamp(frame.ui_fx.x, 0.0, 1.0);
@@ -197,28 +220,31 @@ fn post_fs(in: FsOut) -> @location(0) vec4<f32> {
                 let a = f32(k) * 0.78539816 + phase;
                 let off = vec2<f32>(cos(a) / aspect, sin(a)) * rad;
                 let suv = clamp(in.uv + off, vec2<f32>(0.002), vec2<f32>(0.998));
-                acc += textureSampleLevel(hdr_scene, samp, suv, 0.0).rgb * ring_w;
+                acc += sanitize_rgb(textureSampleLevel(hdr_scene, samp, suv, 0.0).rgb) * ring_w;
                 wsum += ring_w;
             }
         }
         hdr = (acc / wsum) * mix(1.0, 0.48, blur_t);
     }
 
-    // Subtle soft bright-pass solar bloom (picks up sun disc, water glints, lantern & grill embers)
+    // Silky Karis-weighted solar bloom (tight smooth taps eliminate grainy sparkle through crossing leaves!)
     let texel = 1.0 / vec2<f32>(textureDimensions(hdr_scene));
     var bloom = vec3<f32>(0.0);
+    var b_wsum = 0.0;
     let offs = array<vec2<f32>, 8>(
-        vec2<f32>( 2.5,  0.0), vec2<f32>(-2.5,  0.0),
-        vec2<f32>( 0.0,  2.5), vec2<f32>( 0.0, -2.5),
-        vec2<f32>( 4.5,  4.5), vec2<f32>(-4.5,  4.5),
-        vec2<f32>( 4.5, -4.5), vec2<f32>(-4.5, -4.5),
+        vec2<f32>( 1.5,  0.0), vec2<f32>(-1.5,  0.0),
+        vec2<f32>( 0.0,  1.5), vec2<f32>( 0.0, -1.5),
+        vec2<f32>( 2.5,  2.5), vec2<f32>(-2.5,  2.5),
+        vec2<f32>( 2.5, -2.5), vec2<f32>(-2.5, -2.5),
     );
     for (var i = 0; i < 8; i = i + 1) {
-        let s = textureSampleLevel(hdr_scene, samp, clamp(in.uv + offs[i] * texel, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb;
+        let s = sanitize_rgb(textureSampleLevel(hdr_scene, samp, clamp(in.uv + offs[i] * texel, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb);
         let lum = dot(s, vec3<f32>(0.2126, 0.7152, 0.0722));
-        bloom += s * smoothstep(1.15, 2.8, lum);
+        let kw = 1.0 / (1.0 + lum * 0.35);
+        bloom += s * smoothstep(1.45, 3.4, lum) * kw;
+        b_wsum += kw;
     }
-    hdr += (bloom / 8.0) * 0.24;
+    hdr = sanitize_rgb(hdr + (bloom / max(b_wsum, 1e-4)) * 0.20);
 
     // Gentle underwater vignette when diving
     if (frame.cam_fwd.w > 0.5) {

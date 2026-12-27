@@ -936,7 +936,7 @@ def _run_glfw_gl_loop(args, shots_dir: Path):
                     pb = Image.alpha_composite(pb, ctrl._last_hud_img)
                 rgba = np.ascontiguousarray(np.asarray(pb, dtype=np.uint8))
             else:
-                rgba = ren.render_rgba_array(
+                rgba = ren.render_rgba_pipelined(
                     app.ocean.camera, app.scene, game=app.game, dt=dt,
                     third_person=app.ocean.third_person, cam_state=app.cam_state,
                     highlight_selected=app.menu.open or app.placing is not None,

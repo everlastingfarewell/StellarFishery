@@ -386,15 +386,23 @@ struct TraceHit {
     confidence: f32,
 };
 
+fn safe_normalize3(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let l2 = dot(v, v);
+    if (l2 > 1e-8) {
+        return v * inverseSqrt(l2);
+    }
+    return fallback;
+}
+
 fn trace_ssr(start: vec3<f32>, dir: vec3<f32>, cam_dist: f32) -> TraceHit {
-    if (frame.ocean_flags.x < 0.5 || cam_dist > 54.0 || dir.y > 0.62) {
+    if (frame.ocean_flags.x < 0.5 || cam_dist > 50.0 || dir.y > 0.62) {
         return TraceHit(vec3<f32>(0.0), 0.0, 0.0);
     }
     let dims = vec2<f32>(textureDimensions(opaque_gbuf));
     var prev_t = 0.0;
-    for (var i = 1; i <= 36; i = i + 1) {
+    for (var i = 1; i <= 24; i = i + 1) {
         let fi = f32(i);
-        let t = fi * (0.095 + 0.022 * fi);
+        let t = fi * (0.14 + 0.048 * fi);
         let p = start + dir * t;
         let q = frame.view_proj * vec4<f32>(p, 1.0);
         if (q.w < 0.15) {
@@ -521,7 +529,7 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
     var reflection = mix(sky_refl, ssr.color, ssr.confidence * (1.0 - v.rough * 1.8));
 
     // GGX Solar Specular Glitter (sharp dancing sparkle on crisp wavelets)
-    let h_vec = normalize(sun + view);
+    let h_vec = safe_normalize3(sun + view, vec3<f32>(0.0, 1.0, 0.0));
     let ndh = max(dot(n, h_vec), 0.0);
     let ndl = max(dot(n, sun), 0.0);
     let spec_rough = clamp(v.rough * 0.9 + 0.022, 0.022, 0.45);
@@ -554,74 +562,75 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
     var water_col = mix(refracted_water, reflection, fresnel) + sss + solar_glint + water_sparkle;
 
     // 6. 4-Scale Granular Micro-Bubble Sea Foam + Surging Bore Fizz + 3D Bubble Specular Glints!
+    // Early-out skips 9 Voronoi loops per pixel across open foam-free ocean for a huge GPU speedup!
     if (frame.ocean_flags.z > 0.5) {
         let t = frame.eye_time.w;
-        let sw = eval_swash(v.world.xz, t);
-        let flow = sample_ocean_band(v.world.xz, 1u).slopes.zw;
-        let f_layers = evaluate_foam_layers(v.world.xz, flow, t);
-        let lace = f_layers.x;
-        let breakup = fbm2(v.world.xz * 0.62 + vec2<f32>(t * 0.12, -t * 0.06));
-        let warp = vec2<f32>(breakup - 0.5, fbm2(v.world.xz * 1.35 - vec2<f32>(t * 0.15, t * 0.09)) - 0.5) * 0.42;
-        let p_bub = v.world.xz + warp + vec2<f32>(sw.y * 0.25, 0.0);
-
-        // Crisp frothy surging bore lip right at the curved advancing waterline + broken lacy trailing foam arcs!
-        // Keeps clear turquoise water visible between delicate bubble ribbons instead of a solid white blanket!
         let swash_depth = max(0.0, geom_depth);
-        let bore_lip_mask = (1.0 - smoothstep(0.008, 0.11, swash_depth)) * smoothstep(0.001, 0.022, swash_depth)
-                          * (0.62 + 0.55 * sw.y);
-        let surf_ripple = smoothstep(0.38, 0.88, 0.5 + 0.5 * sin(swash_depth * 26.0 - t * 3.0 + breakup * 6.5));
-        let recede_arc = (1.0 - smoothstep(0.06, 0.36, swash_depth)) * smoothstep(0.025, 0.11, swash_depth)
-                       * surf_ripple * (0.45 + 0.55 * lace) * 0.72;
-        let foam_raw = clamp(max(v.foam_cov * 0.62, bore_lip_mask * 1.12) + recede_arc * 0.55, 0.0, 0.98);
-        let thin_edge = smoothstep(0.003, 0.028, max(optical_path, geom_depth));
+        let near_shore = swash_depth < 0.55;
+        if (v.foam_cov > 0.05 || near_shore) {
+            let sw = eval_swash(v.world.xz, t);
+            let breakup = fbm2(v.world.xz * 0.62 + vec2<f32>(t * 0.12, -t * 0.06));
+            let bore_lip_mask = (1.0 - smoothstep(0.008, 0.11, swash_depth)) * smoothstep(0.001, 0.022, swash_depth)
+                              * (0.62 + 0.55 * sw.y);
+            let surf_ripple = smoothstep(0.38, 0.88, 0.5 + 0.5 * sin(swash_depth * 26.0 - t * 3.0 + breakup * 6.5));
+            let flow = sample_ocean_band(v.world.xz, 1u).slopes.zw;
+            let f_layers = evaluate_foam_layers(v.world.xz, flow, t);
+            let lace = f_layers.x;
+            let recede_arc = (1.0 - smoothstep(0.06, 0.36, swash_depth)) * smoothstep(0.025, 0.11, swash_depth)
+                           * surf_ripple * (0.45 + 0.55 * lace) * 0.72;
+            let foam_raw = clamp(max(v.foam_cov * 0.62, bore_lip_mask * 1.12) + recede_arc * 0.55, 0.0, 0.98);
+            let thin_edge = smoothstep(0.003, 0.028, max(optical_path, geom_depth));
 
-        // Layer A: Subtle submerged milky-turquoise aerated plume only right under crashing bore
-        let sub_veil = smoothstep(0.24, 0.78, foam_raw * (0.58 + 0.52 * breakup)) * thin_edge;
-        let aqua_veil = vec3<f32>(0.20, 0.60, 0.62) * (0.55 + 0.45 * clamp(sun.y, 0.15, 1.0)) * (0.6 + 0.4 * shadow);
-        water_col = mix(water_col, mix(water_col, aqua_veil, 0.48), sub_veil * 0.42);
+            if (foam_raw * thin_edge > 0.04) {
+                let warp = vec2<f32>(breakup - 0.5, fbm2(v.world.xz * 1.35 - vec2<f32>(t * 0.15, t * 0.09)) - 0.5) * 0.42;
+                let p_bub = v.world.xz + warp + vec2<f32>(sw.y * 0.25, 0.0);
 
-        // Layer B: Open lacy webbing with clear dark-water pores inside!
-        let web_density = smoothstep(0.34, 0.80, foam_raw * (0.52 + 0.62 * lace) - (1.0 - lace) * 0.42) * thin_edge;
+                // Layer A: Subtle submerged milky-turquoise aerated plume only right under crashing bore
+                let sub_veil = smoothstep(0.24, 0.78, foam_raw * (0.58 + 0.52 * breakup)) * thin_edge;
+                let aqua_veil = vec3<f32>(0.20, 0.60, 0.62) * (0.55 + 0.45 * clamp(sun.y, 0.15, 1.0)) * (0.6 + 0.4 * shadow);
+                water_col = mix(water_col, mix(water_col, aqua_veil, 0.48), sub_veil * 0.42);
 
-        // Layer C & D: TRUE GRANULAR INDIVIDUAL 3D MICRO-BUBBLES (2.5cm + 1.1cm) & 4mm Effervescent Fizz!
-        let bub_fade_m = 1.0 - smoothstep(8.0, 36.0, dist);
-        let bub_fade_s = 1.0 - smoothstep(3.5, 18.0, dist);
-        let bub_fade_f = 1.0 - smoothstep(1.8, 10.0, dist);
+                // Layer B: Open lacy webbing with clear dark-water pores inside!
+                let web_density = smoothstep(0.34, 0.80, foam_raw * (0.52 + 0.62 * lace) - (1.0 - lace) * 0.42) * thin_edge;
 
-        let bm = micro_bubble_layer(p_bub * 32.0 + vec2<f32>(t * 0.22, -t * 0.14));
-        var bs = vec4<f32>(0.0);
-        if (bub_fade_s > 0.01) {
-            bs = micro_bubble_layer(p_bub * 78.0 + vec2<f32>(-t * 0.35, t * 0.25));
+                // Layer C & D: TRUE GRANULAR INDIVIDUAL 3D MICRO-BUBBLES (2.5cm + 1.1cm) & 4mm Effervescent Fizz!
+                let bub_fade_m = 1.0 - smoothstep(8.0, 34.0, dist);
+                let bub_fade_s = 1.0 - smoothstep(3.5, 16.0, dist);
+                let bub_fade_f = 1.0 - smoothstep(1.8, 10.0, dist);
+
+                var bm = vec4<f32>(0.0);
+                if (bub_fade_m > 0.01) {
+                    bm = micro_bubble_layer(p_bub * 32.0 + vec2<f32>(t * 0.22, -t * 0.14));
+                }
+                var bs = vec4<f32>(0.0);
+                if (bub_fade_s > 0.01) {
+                    bs = micro_bubble_layer(p_bub * 78.0 + vec2<f32>(-t * 0.35, t * 0.25));
+                }
+                var fizz = 0.0;
+                if (bub_fade_f > 0.01) {
+                    let fg = hash21(floor(p_bub * 175.0 + vec2<f32>(t * 1.2, -t * 0.8)));
+                    fizz = smoothstep(0.56, 0.94, fg) * bub_fade_f;
+                }
+
+                let bub_zone = clamp(foam_raw * 1.05 + bore_lip_mask * 0.72, 0.0, 1.0) * thin_edge;
+                let round_m = bm.x * smoothstep(0.28, 0.76, bub_zone * (0.48 + 0.72 * lace)) * bub_fade_m;
+                let round_s = bs.x * smoothstep(0.22, 0.68, bub_zone * (0.58 + 0.52 * lace)) * bub_fade_s;
+                let fizz_dots = fizz * smoothstep(0.26, 0.68, bub_zone + bore_lip_mask * 0.55) * 0.80;
+
+                let foam_mask = clamp(web_density * 0.68 + round_m * 0.56 + round_s * 0.54 + fizz_dots * 0.44, 0.0, 0.96);
+
+                // Per-bubble 3D hemispherical dome normals -> crisp sunlit pinpoint highlights + cool undersides!
+                let dome_xy = (bm.yz * 0.95 * bub_fade_m + bs.yz * 1.05 * bub_fade_s);
+                let foam_n = safe_normalize3(n + vec3<f32>(dome_xy.x * 1.45, 0.0, dome_xy.y * 1.45), vec3<f32>(0.0, 1.0, 0.0));
+                let f_ndl = max(dot(foam_n, sun), 0.0);
+                let bub_spec = pow(max(dot(foam_n, h_vec), 0.0001), 88.0) * (0.65 + 1.45 * (bm.w * bub_fade_m + bs.w * bub_fade_s + fizz)) * shadow;
+                let foam_shad = vec3<f32>(0.36, 0.56, 0.62);
+                let foam_hi = vec3<f32>(0.98, 1.00, 0.99) * mix(vec3<f32>(1.0), vec3<f32>(1.06, 0.76, 0.50), sunset);
+                let grain_mod = mix(0.86, 1.08, clamp(round_m * 0.5 + round_s * 0.5 + fizz * 0.4, 0.0, 1.0));
+                let foam_lit = mix(foam_shad, foam_hi, 0.30 + 0.70 * f_ndl * shadow) * grain_mod + sun_col * bub_spec * 0.45;
+                water_col = mix(water_col, foam_lit, foam_mask * 0.92);
+            }
         }
-        var fizz = 0.0;
-        if (bub_fade_f > 0.01) {
-            let fg = hash21(floor(p_bub * 175.0 + vec2<f32>(t * 1.2, -t * 0.8)));
-            fizz = smoothstep(0.56, 0.94, fg) * bub_fade_f;
-        }
-
-        // Dense crisp micro-bubbles cluster along lacy foam rims & the surging swash lip!
-        let bub_zone = clamp(foam_raw * 1.05 + bore_lip_mask * 0.72, 0.0, 1.0) * thin_edge;
-        let round_m = bm.x * smoothstep(0.28, 0.76, bub_zone * (0.48 + 0.72 * lace)) * bub_fade_m;
-        let round_s = bs.x * smoothstep(0.22, 0.68, bub_zone * (0.58 + 0.52 * lace)) * bub_fade_s;
-        let fizz_dots = fizz * smoothstep(0.26, 0.68, bub_zone + bore_lip_mask * 0.55) * 0.80;
-
-        // Combine lacy froth with granular individual spherical bubbles so edges look fizzy & porous!
-        let foam_mask = clamp(web_density * 0.68 + round_m * 0.56 + round_s * 0.54 + fizz_dots * 0.44, 0.0, 0.96);
-
-        // True per-bubble 3D hemispherical dome normals -> bright sunlit pinpoint highlights + shadowed bubble undersides!
-        let feps = 0.035;
-        let fx = evaluate_foam_layers(v.world.xz + vec2<f32>(feps, 0.0), flow, t).x;
-        let fz = evaluate_foam_layers(v.world.xz + vec2<f32>(0.0, feps), flow, t).x;
-        let dome_xy = (bm.yz * 0.85 * bub_fade_m + bs.yz * 0.95 * bub_fade_s);
-        let foam_n = normalize(n + vec3<f32>((lace - fx) * 1.9 + dome_xy.x * 1.35, 0.0, (lace - fz) * 1.9 + dome_xy.y * 1.35));
-        let f_ndl = max(dot(foam_n, sun), 0.0);
-        // Sparkling pinpoint glossy specular glints on individual micro-bubble domes!
-        let bub_spec = pow(max(dot(foam_n, h_vec), 0.0), 88.0) * (0.65 + 1.45 * (bm.w * bub_fade_m + bs.w * bub_fade_s + fizz)) * shadow;
-        let foam_shad = vec3<f32>(0.36, 0.56, 0.62);
-        let foam_hi = vec3<f32>(0.98, 1.00, 0.99) * mix(vec3<f32>(1.0), vec3<f32>(1.06, 0.76, 0.50), sunset);
-        let grain_mod = mix(0.86, 1.08, clamp(round_m * 0.5 + round_s * 0.5 + fizz * 0.4, 0.0, 1.0));
-        let foam_lit = mix(foam_shad, foam_hi, 0.30 + 0.70 * f_ndl * shadow) * grain_mod + sun_col * bub_spec * 0.45;
-        water_col = mix(water_col, foam_lit, foam_mask * 0.92);
     }
 
     // Soft shoreline alpha feather (smoothly merges crystal-clear thin swash sheet over dark mirror-wet sand!)
@@ -630,8 +639,9 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
 
     // Match aerial perspective fog at far horizon (512m) for seamless sea-to-sky blend
     let fog_t = 1.0 - exp(-max(dist - 35.0, 0.0) * 0.0044);
-    let fog_col = physical_sky_color(normalize(vec3<f32>(-view.x, 0.04, -view.z)));
+    let fog_col = physical_sky_color(safe_normalize3(vec3<f32>(-view.x, 0.04, -view.z), vec3<f32>(0.0, 0.04, 1.0)));
     water_col = mix(water_col, fog_col, clamp(fog_t, 0.0, 0.82));
 
-    return vec4<f32>(max(water_col, vec3<f32>(0.0)), 1.0);
+    let safe_col = select(vec3<f32>(0.0), clamp(water_col, vec3<f32>(0.0), vec3<f32>(24.0)), all(water_col == water_col));
+    return vec4<f32>(safe_col, 1.0);
 }

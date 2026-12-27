@@ -189,10 +189,28 @@ class TestDesktopMathAndRenderer(unittest.TestCase):
         self.assertEqual(arr_noon.shape, (180, 320, 3))
         self.assertGreater(float(arr_noon.std()), 15.0)
 
-        # Underwater Snell's window & caustics
+        # Underwater Snell's window, caustics & zero NaN black-spot regression on dense brain coral
         cam.x, cam.z, cam.height, cam.yaw, cam.pitch = 6.5, -13.0, -1.5, 0.35, 0.18
         img_uw = ren.render_to_pil(cam, app.scene, game=app.game, dt=0.03)
-        self.assertGreater(float(np.asarray(img_uw).std()), 10.0)
+        arr_uw = np.asarray(img_uw)
+        self.assertGreater(float(arr_uw.std()), 10.0)
+        uw_black = int(((arr_uw[:, :, 0] == 0) & (arr_uw[:, :, 1] == 0) & (arr_uw[:, :, 2] == 0)).sum())
+        self.assertEqual(uw_black, 0)
+
+        brain_corals = [c for c in app.game.corals if c[2] == 1]
+        if brain_corals:
+            bx, bz = brain_corals[0][0], brain_corals[0][1]
+            by = float(coastal_height(bx, bz))
+            cam.x, cam.z, cam.height, cam.yaw, cam.pitch = bx - 2.2, bz - 1.2, by + 0.65, 1.08, -0.22
+            arr_bc = np.asarray(ren.render_to_pil(cam, app.scene, game=app.game, dt=0.03))
+            bc_black = int(((arr_bc[:, :, 0] == 0) & (arr_bc[:, :, 1] == 0) & (arr_bc[:, :, 2] == 0)).sum())
+            self.assertEqual(bc_black, 0)
+
+        # Double-buffered pipelined GPU readback (multi-frame stability + valid RGBA)
+        for _ in range(3):
+            rgba_pipe = ren.render_rgba_pipelined(cam, app.scene, game=app.game, dt=0.02)
+            self.assertEqual(rgba_pipe.shape, (180, 320, 4))
+            self.assertGreater(float(rgba_pipe[:, :, :3].std()), 5.0)
 
         # Teleport back to beach (verifying clean ring-buffer recenter) + cycle presets & subdiv
         ren.cycle_sea_preset()

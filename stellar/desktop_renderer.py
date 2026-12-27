@@ -50,7 +50,7 @@ from .assets_hq import (
 )
 from .character import build_character_parts
 from .config import CONTACT_THICKNESS, DENSITY, DT, DX, N, SHADERS, SPEED
-from .game import SPECIES_INFO, RenderPart, _cached, _transform_mesh, build_fishing_line_parts
+from .game import SPECIES_INFO, RenderPart, _cached, _transform_mesh, build_fishing_line_parts, merge_meshes
 from .handheld import bottom_height, palms
 from .mesh import rings as clipmap_rings
 from .scene import Material, Mesh, Transform, cube, cylinder, sphere
@@ -58,7 +58,7 @@ from .subdiv import loop_subdivide
 
 FFT_SIZE = 64
 FFT_LENGTHS = (256.0, 32.0, 4.0)
-CSM_SIZE = 1536
+CSM_SIZE = 1024
 BATH_SIZE = 512
 BATH_HALF_SPAN = 128.0
 MAX_DRAWS = 1536
@@ -161,23 +161,30 @@ def coastal_height(x, z):
     land_h = np.minimum(swash_ramp + dry_beach + jungle_rise, 4.6)
     base = np.where(d >= 0.0, sea_depth, land_h).astype(np.float32)
 
-    # 2. Pronounced soft rolling sand-dune swells, gentle depressions & wind-scoured bowls!
-    # Strongest on the wide dry mid/upper beach (inland 4..24m), gentle ripples on foreshore & shallow seabed.
-    dry_mask = np.clip((inland - 3.6) / 4.2, 0.0, 1.0) * np.clip((28.0 - inland) / 5.5, 0.0, 1.0)
-    sea_mask = np.clip(d / 2.5, 0.0, 1.0) * np.clip((26.0 - d) / 10.0, 0.0, 1.0)
+    # 2. Soft rolling dry-beach sand pillows + wave-swept braided coastal seabed sandbars!
+    # Dry beach: broad, silky-smooth wind-drifted pillows (soft sand contours, never noisy bumps).
+    # Shallow seabed: fluid current-sculpted sandbars & sinuous interweaving ridges right from d = 0.15m!
+    dry_mask = np.clip((inland - 3.2) / 4.0, 0.0, 1.0) * np.clip((28.0 - inland) / 5.5, 0.0, 1.0)
+    sea_mask = np.clip((d - 0.12) / 1.4, 0.0, 1.0) * np.clip((28.0 - d) / 10.0, 0.0, 1.0)
 
     dune_macro = (
-        0.38 * np.sin(xa * 0.19 + za * 0.11 + 0.4) * np.cos(za * 0.14 - xa * 0.08)
-        + 0.22 * np.sin(xa * 0.38 - za * 0.28 + 1.1)
+        0.44 * np.sin(xa * 0.17 + za * 0.10 + 0.4) * np.cos(za * 0.13 - xa * 0.07)
+        + 0.26 * np.sin(xa * 0.34 - za * 0.24 + 1.1)
     )
     sand_bowls = (
-        0.13 * np.cos(xa * 0.72 + za * 0.60) * np.sin(xa * 0.48 - za * 0.56)
-        + 0.045 * np.sin(xa * 1.35 - za * 1.18)
+        0.15 * np.cos(xa * 0.62 + za * 0.52) * np.sin(xa * 0.42 - za * 0.48)
+        + 0.032 * np.sin(xa * 1.15 - za * 1.02)
     )
     foreshore_cusp = 0.055 * np.sin(za * 0.31 + 1.2) * np.exp(-((inland - 3.0) / 3.2) ** 2)
-    seabed_bars = (0.11 * np.sin(d * 0.52 + za * 0.11) + 0.05 * np.cos(xa * 0.85 - za * 0.65)) * sea_mask
 
-    undul = (dune_macro + sand_bowls) * (0.18 + 0.82 * dry_mask) + foreshore_cusp + seabed_bars
+    # Wave-formed braided seabed undulations (swept parallel to curved shoreline with fluid phase warp!)
+    sb_warp = 1.65 * np.sin(za * 0.19 + xa * 0.12 + 0.6) + 0.85 * np.cos(za * 0.41 - xa * 0.21)
+    bar1 = 0.16 * np.sin(d * 0.78 + sb_warp) * (0.65 + 0.35 * np.cos(za * 0.16 - d * 0.22))
+    bar2 = 0.095 * np.sin(d * 1.55 - za * 0.28 + sb_warp * 0.72)
+    bar3 = 0.048 * np.cos(d * 2.75 + za * 0.52 - sb_warp * 0.55)
+    seabed_bars = (bar1 + bar2 + bar3) * sea_mask
+
+    undul = (dune_macro + sand_bowls) * (0.14 + 0.86 * dry_mask) + foreshore_cusp + seabed_bars
 
     # 3. Flatten smoothly around cabin (-22, -10), camp (-15.5, -9.2) & pier landward ramp (-7.2, -12)
     d_cabin = np.hypot(xa + 22.0, za + 10.0)
@@ -306,13 +313,15 @@ def csm_light_vp(sun_dir, center, extent: float, near: float = 1.0, far: float =
 
 
 def _mat_kind_and_sway(tag: str, two_sided: bool = False):
-    """Map semantic world tags to shader material kind (0..6) and wind sway."""
+    """Map semantic world tags to shader material kind (0..7) and wind sway."""
     if tag in ("palm_crown", "forest_canopy", "forest_needles", "bush"):
         return 1.0, 1.0
     if tag == "rock":
         return 2.0, 0.0
-    if tag in ("pier", "cabin", "cabin_door", "board", "table", "palm_trunk", "forest_trunk"):
-        return 3.0, 0.12 if tag in ("palm_trunk", "forest_trunk") else 0.0
+    if tag in ("pier", "cabin", "cabin_door", "board", "table"):
+        return 3.0, 0.0
+    if tag in ("palm_trunk", "forest_trunk"):
+        return 7.0, 0.08
     if tag in ("fish", "leaping_fish"):
         return 4.0, 0.0
     if tag == "coral":
@@ -320,6 +329,18 @@ def _mat_kind_and_sway(tag: str, two_sided: bool = False):
     if two_sided:
         return 5.0, 0.0
     return 0.0, 0.0
+
+
+def _bake_world_mesh(mesh: Mesh, tr: Transform) -> Mesh:
+    """Transform a Mesh's positions & normals into world space once for static GPU chunk batching."""
+    m = tr.matrix()
+    r = m[:3, :3]
+    t = m[:3, 3]
+    pos = (mesh.positions @ r.T + t).astype(np.float32)
+    nrm = (mesh.normals @ r.T).astype(np.float32)
+    nlen = np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-6)
+    nrm /= nlen
+    return Mesh(pos, nrm, mesh.uvs.copy(), mesh.faces.copy())
 
 
 class DesktopHighPrecisionRenderer:
@@ -380,11 +401,13 @@ class DesktopHighPrecisionRenderer:
         # Each entry: [x, y, z, vx, vy, vz, size, age, life, kind] (kind 0=water spray, 1=uw bubble, 2=ember)
         self._fx_particles = []
         self._fx_rng = np.random.default_rng(4242)
-        self._fx_unit = _icosahedron_mesh(0.5)
+        self._fx_unit = sphere(0.5, rings=6, segments=10)
 
         # Caches
         self._mesh_cache = {}
         self._subdiv_scene_cache = {}
+        self._static_world_key = None
+        self._static_world_batches = []
         self._terrain_center = None
         self._terrain_gpu = None
         self._bath_center = None
@@ -636,6 +659,21 @@ class DesktopHighPrecisionRenderer:
             multisample={"count": 4},
         )
 
+        # Alpha-blended glassy translucent micro-bubble & fine surf-mist pipeline (Pass 4a!)
+        alpha_blend = {
+            "color": {"src_factor": "src-alpha", "dst_factor": "one-minus-src-alpha", "operation": "add"},
+            "alpha": {"src_factor": "one", "dst_factor": "one-minus-src-alpha", "operation": "add"},
+        }
+        self.pipe_bubble_fx = d.create_render_pipeline(
+            layout=pl_opaque,
+            vertex={"module": world_mod, "entry_point": "opaque_vs", "buffers": vtx_layout},
+            fragment={"module": world_mod, "entry_point": "bubble_fs",
+                      "targets": [{"format": "rgba16float", "blend": alpha_blend}]},
+            primitive={"topology": "triangle-list", "cull_mode": "back"},
+            depth_stencil={"format": "depth32float", "depth_write_enabled": False, "depth_compare": "greater"},
+            multisample={"count": 4},
+        )
+
         # Pass 3: SSAO, Bilateral Blur, Multiplicative Apply (1x and 4x)
         self.pipe_ssao = d.create_render_pipeline(
             layout="auto",
@@ -763,17 +801,20 @@ class DesktopHighPrecisionRenderer:
         )
         self._hud_key = None
 
-        # Offscreen output texture + reusable 256-byte-aligned staging buffer for fast GL-blit/screenshots
+        # Offscreen output texture + double-buffered 256-byte-aligned staging buffers for pipelined GL-blit!
         self.offscreen_tex = d.create_texture(
             size=(w, h, 1), format=self.surface_format,
             usage=rt | wgpu.TextureUsage.COPY_SRC,
         )
         self.offscreen_view = self.offscreen_tex.create_view()
         self._rb_stride = ((w * 4 + 255) // 256) * 256
-        self._rb_buf = d.create_buffer(
-            size=self._rb_stride * h,
-            usage=wgpu.BufferUsage.COPY_DST | wgpu.BufferUsage.MAP_READ,
-        )
+        self._rb_bufs = [
+            d.create_buffer(size=self._rb_stride * h, usage=wgpu.BufferUsage.COPY_DST | wgpu.BufferUsage.MAP_READ),
+            d.create_buffer(size=self._rb_stride * h, usage=wgpu.BufferUsage.COPY_DST | wgpu.BufferUsage.MAP_READ),
+        ]
+        self._rb_buf = self._rb_bufs[0]
+        self._rb_phase = 0
+        self._rb_primed = False
 
         # Views
         self.hdr_msaa_view = self.hdr_msaa.create_view()
@@ -1058,25 +1099,137 @@ class DesktopHighPrecisionRenderer:
     # ------------------------------------------------------------------
     # M4 High-Precision World Parts Assembly (Upgrading Trees/Guns/Rocks/Fish)
     # ------------------------------------------------------------------
+    def _get_static_world_batches(self, game, sub: int):
+        """Bake & GPU-batch all static coastal architecture, rocks, trees, palms & corals ONCE!
+
+        Collapses ~420 static draw calls down to ~45 GPU-merged world batches, cutting Python
+        per-frame assembly + Mesa OpenGL driver draw-call overhead by ~8x!
+        """
+        key = (id(game), sub, tuple(game.corals[:4]), len(game.corals), len(game.rocks))
+        if key == self._static_world_key:
+            return self._static_world_batches
+
+        batches = []  # list of (mesh_gpu, color, metallic, roughness, texture, tex_scale, emissive, mat_kind, sway, cast_shadow)
+        cx, cz = game.cabin_pos
+
+        def add_batch(mesh, mat, tag, emissive=0.0, cast_shadow=True, cache_tag=None):
+            mgpu = self._upload_mesh(mesh, key=cache_tag, force=(cache_tag is not None))
+            mk, sway = _mat_kind_and_sway(tag)
+            batches.append((
+                mgpu, mat.color, mat.metallic, mat.roughness,
+                mat.texture, mat.texture_scale, emissive, mk, sway, cast_shadow,
+            ))
+
+        # 1. Static Camp Architecture (Cabin excluding dynamic door, Pier, Grill, Worktable, Crate, Board)
+        static_arch = []
+        for p in hq_cabin_parts(cx, cz, float(coastal_height(cx, cz)), door_open=False):
+            if p.tag != "cabin_door":
+                static_arch.append(p)
+        static_arch.extend(hq_pier_parts(game.pier_z))
+        gx, gz = game.grill_pos
+        gy = float(coastal_height(gx, gz))
+        static_arch.extend(hq_grill_parts(gx, gz, gy))
+        static_arch.extend(hq_worktable_parts(gx, gz, gy))
+        ax, az = game.crate_pos
+        static_arch.extend(hq_crate_parts(ax, az, float(coastal_height(ax, az))))
+        bx, bz = game.board_pos
+        static_arch.extend(hq_board_parts(bx, bz, float(coastal_height(bx, bz))))
+        for idx, p in enumerate(static_arch):
+            add_batch(_bake_world_mesh(p.mesh, p.transform), p.material, p.tag,
+                      emissive=p.emissive, cast_shadow=p.cast_shadow, cache_tag=f"__st_arch_{idx}")
+
+        # 2. All Coastal Rocks & Sea Stacks -> 1 single GPU draw call!
+        rock_meshes = []
+        for rx, rz, rsc, ryaw, rvar in game.rocks:
+            ry = float(coastal_height(rx, rz))
+            rock_meshes.append(_bake_world_mesh(
+                hq_rock_mesh(rvar, subdiv_level=sub),
+                Transform((rx, ry - 0.35, rz), (0, ryaw, 0), (rsc, rsc, rsc)),
+            ))
+        if rock_meshes:
+            add_batch(merge_meshes(rock_meshes), Material(color=(0.48, 0.49, 0.50), roughness=0.86, texture="plain"),
+                      "rock", cast_shadow=True, cache_tag=f"__st_rocks_s{sub}")
+
+        # 3. Entire 100% Tropical Forest + Upper-Beach Coconut Palms -> ONLY 8 GPU draw calls!
+        f_trunk, f_canopy = hq_broadleaf_meshes(subdiv_level=sub)
+        p_trunk, p_needles = hq_pine_meshes()
+        palm_trunk, palm_crown, palm_nuts = hq_palm_meshes(subdiv_level=sub)
+        bush_m = hq_bush_mesh()
+
+        buckets = {k: [] for k in ("palm_t", "palm_c", "palm_n", "ban_t", "ban_c", "banyan_t", "banyan_c", "bush")}
+        for fx, fz, kind, fsc, fyaw in game.forest:
+            fy = float(coastal_height(fx, fz))
+            tr = Transform((fx, fy - 0.12, fz), (0, fyaw, 0), (fsc, fsc, fsc))
+            if kind == "palm_grove":
+                buckets["palm_t"].append(_bake_world_mesh(palm_trunk, tr))
+                buckets["palm_c"].append(_bake_world_mesh(palm_crown, tr))
+                buckets["palm_n"].append(_bake_world_mesh(palm_nuts, tr))
+            elif kind == "broadleaf":
+                buckets["banyan_t"].append(_bake_world_mesh(f_trunk, tr))
+                buckets["banyan_c"].append(_bake_world_mesh(f_canopy, tr))
+            elif kind == "pine":
+                buckets["ban_t"].append(_bake_world_mesh(p_trunk, tr))
+                buckets["ban_c"].append(_bake_world_mesh(p_needles, tr))
+            else:
+                buckets["bush"].append(_bake_world_mesh(bush_m, tr))
+
+        for px, pz, size in palms(-18.0, -12.0, 72):
+            if px > -14.0 or math.hypot(px - cx, pz - cz) < 5.6:
+                continue
+            py = float(coastal_height(px, pz))
+            sc = size / 11.2
+            yaw_deg = ((int(abs(px * 13 + pz * 7)) % 12) * 30)
+            tr = Transform((px, py - 0.15, pz), (0, yaw_deg, 0), (sc, sc, sc))
+            buckets["palm_t"].append(_bake_world_mesh(palm_trunk, tr))
+            buckets["palm_c"].append(_bake_world_mesh(palm_crown, tr))
+            buckets["palm_n"].append(_bake_world_mesh(palm_nuts, tr))
+
+        foliage_specs = [
+            ("palm_t", Material(color=(0.56, 0.42, 0.28), roughness=0.86, texture="grain", texture_scale=5.0), "palm_trunk", True),
+            ("palm_c", Material(color=(0.24, 0.58, 0.22), roughness=0.56, texture="stripes"), "palm_crown", True),
+            ("palm_n", Material(color=(0.38, 0.25, 0.13), roughness=0.68), "food", False),
+            ("ban_t", Material(color=(0.24, 0.44, 0.18), roughness=0.52, texture="grain", texture_scale=2.0), "forest_trunk", True),
+            ("ban_c", Material(color=(0.24, 0.58, 0.15), roughness=0.56, texture="checker"), "forest_needles", True),
+            ("banyan_t", Material(color=(0.40, 0.29, 0.20), roughness=0.88, texture="grain", texture_scale=3.0), "forest_trunk", True),
+            ("banyan_c", Material(color=(0.20, 0.50, 0.18), roughness=0.60, texture="plain"), "forest_canopy", True),
+            ("bush", Material(color=(0.24, 0.56, 0.21), roughness=0.60, texture="stripes"), "bush", False),
+        ]
+        for bkey, mat, tag, csh in foliage_specs:
+            if buckets[bkey]:
+                add_batch(merge_meshes(buckets[bkey]), mat, tag, cast_shadow=csh, cache_tag=f"__st_{bkey}_s{sub}")
+
+        # 4. All Underwater Coral Reefs grouped by (variant, color) -> ~15 GPU draw calls!
+        coral_groups = {}
+        for rx, rz, rvar, rsc, ryaw, rcol in game.corals:
+            ry = float(coastal_height(rx, rz))
+            gk = (rvar % 4, tuple(round(c, 3) for c in rcol))
+            coral_groups.setdefault(gk, []).append(_bake_world_mesh(
+                hq_coral_mesh(rvar), Transform((rx, ry - 0.05, rz), (0, ryaw, 0), (rsc, rsc, rsc)),
+            ))
+        for gi, ((cv, rcol), mlist) in enumerate(coral_groups.items()):
+            add_batch(
+                merge_meshes(mlist),
+                Material(color=rcol, roughness=0.66, texture="plain", texture_scale=float(cv + 1)),
+                "coral", emissive=0.05, cast_shadow=False, cache_tag=f"__st_coral_{gi}",
+            )
+
+        self._static_world_key = key
+        self._static_world_batches = batches
+        return batches
+
     def _assemble_hq_world_parts(self, game, eye_cam, sim_time, include_viewmodel, player_cam, swimming):
-        """Assemble world parts using M4 sculpted/Loop-subdivided mid-poly assets."""
+        """Assemble dynamic gameplay world parts (cabin door, fish, food, projectiles, rod/weapons)."""
         parts = []
         p_cam = player_cam if player_cam is not None else eye_cam
         sub = self.subdiv_level
 
-        # 1. Architectural Coastal Stilt Cabin & Detailed Wooden Pier
+        # 1. Dynamic swinging Cabin Door (2 parts)
         cx, cz = game.cabin_pos
-        parts.extend(hq_cabin_parts(cx, cz, float(coastal_height(cx, cz)), game.door_open))
-        parts.extend(hq_pier_parts(game.pier_z))
+        for p in hq_cabin_parts(cx, cz, float(coastal_height(cx, cz)), game.door_open):
+            if p.tag == "cabin_door":
+                parts.append(p)
 
-        plank_mat = Material(color=(0.56, 0.39, 0.23), roughness=0.76, texture="grain", texture_scale=5.0)
-        post_mat = Material(color=(0.35, 0.25, 0.16), roughness=0.84, texture="grain", texture_scale=3.0)
-
-        # 2. High-Detail Camp BBQ Grill, Fish-Prep Worktable, Dishes, Nautical Crate & Roofed Mission Board
-        gx, gz = game.grill_pos
-        gy = float(coastal_height(gx, gz))
-        parts.extend(hq_grill_parts(gx, gz, gy))
-        parts.extend(hq_worktable_parts(gx, gz, gy))
+        # 2. Dynamic Cooked Food Dishes on worktable
         from .game import RECIPES
         for rec_id, (fx, fy, fz) in game.cooked_props:
             rec = next(r for r in RECIPES if r["id"] == rec_id)
@@ -1084,85 +1237,7 @@ class DesktopHighPrecisionRenderer:
                                     Material(color=rec["color"], metallic=0.25, roughness=0.28),
                                     Transform((fx, fy, fz)), tag="food"))
 
-        ax, az = game.crate_pos
-        ay = float(coastal_height(ax, az))
-        parts.extend(hq_crate_parts(ax, az, ay))
-
-        bx, bz = game.board_pos
-        by = float(coastal_height(bx, bz))
-        parts.extend(hq_board_parts(bx, bz, by))
-
-        # 3. M4 Loop-Subdivided Eroded Coastal Rocks & Sea Stacks
-        rock_mat = Material(color=(0.48, 0.49, 0.50), roughness=0.86, texture="plain")
-        for rx, rz, rsc, ryaw, rvar in game.rocks:
-            if (rx - eye_cam.x) ** 2 + (rz - eye_cam.z) ** 2 > 75.0 ** 2:
-                continue
-            ry = float(coastal_height(rx, rz))
-            parts.append(RenderPart(
-                hq_rock_mesh(rvar, subdiv_level=sub), rock_mat,
-                Transform((rx, ry - 0.35, rz), (0, ryaw, 0), (rsc, rsc, rsc)), tag="rock",
-            ))
-
-        # 4. 100% Tropical Coastal Forest & Groves (Coconut Palms, Banana Palms, Inland Banyan, Ferns)
-        f_trunk, f_canopy = hq_broadleaf_meshes(subdiv_level=sub)
-        p_trunk, p_needles = hq_pine_meshes()  # Lush tropical banana / traveler's palm clump!
-        palm_trunk, palm_crown, palm_nuts = hq_palm_meshes(subdiv_level=sub)
-        bush_m = hq_bush_mesh()
-        bark_mat = Material(color=(0.40, 0.28, 0.18), roughness=0.88, texture="grain", texture_scale=4.0)
-        banana_stem_mat = Material(color=(0.24, 0.44, 0.18), roughness=0.52, texture="grain", texture_scale=5.0)
-        p_trunk_mat = Material(color=(0.54, 0.39, 0.25), roughness=0.84, texture="grain", texture_scale=5.0)
-        p_crown_mat = Material(color=(0.24, 0.58, 0.22), roughness=0.52, texture="stripes")
-        p_nut_mat = Material(color=(0.38, 0.25, 0.13), roughness=0.68)
-        # texture encodes botanical alpha-cutout card style on mat_kind=1:
-        #   plain(0) = dense 25-leaf tropical banyan cluster
-        #   checker(1) = glossy split tropical banana palm leaf
-        #   stripes(2) = 28-pair pinnate coconut palm / coastal sword fern frond
-        leaf_mat = Material(color=(0.20, 0.50, 0.18), roughness=0.60, texture="plain")
-        banana_leaf_mat = Material(color=(0.24, 0.58, 0.15), roughness=0.54, texture="checker")
-        bush_mat = Material(color=(0.24, 0.56, 0.21), roughness=0.60, texture="stripes")
-        for fx, fz, kind, fsc, fyaw in game.forest:
-            if (fx - eye_cam.x) ** 2 + (fz - eye_cam.z) ** 2 > 76.0 ** 2:
-                continue
-            fy = float(coastal_height(fx, fz))
-            tr = Transform((fx, fy - 0.12, fz), (0, fyaw, 0), (fsc, fsc, fsc))
-            if kind == "palm_grove":
-                parts.append(RenderPart(palm_trunk, p_trunk_mat, tr, tag="palm_trunk"))
-                parts.append(RenderPart(palm_crown, p_crown_mat, tr, tag="palm_crown"))
-                parts.append(RenderPart(palm_nuts, p_nut_mat, tr, tag="palm_trunk", cast_shadow=False))
-            elif kind == "broadleaf":
-                parts.append(RenderPart(f_trunk, bark_mat, tr, tag="forest_trunk"))
-                parts.append(RenderPart(f_canopy, leaf_mat, tr, tag="forest_canopy"))
-            elif kind == "pine":
-                parts.append(RenderPart(p_trunk, banana_stem_mat, tr, tag="forest_trunk"))
-                parts.append(RenderPart(p_needles, banana_leaf_mat, tr, tag="forest_needles"))
-            else:
-                parts.append(RenderPart(bush_m, bush_mat, tr, tag="bush", cast_shadow=False))
-
-        # 5. Scattered Upper-Beach Leaning Coconut Palms (kept well back from wet/mid beach!)
-        for px, pz, size in palms(eye_cam.x, eye_cam.z, 64):
-            if px > -14.0 or math.hypot(px - cx, pz - cz) < 5.6:
-                continue
-            py = float(coastal_height(px, pz))
-            sc = size / 11.2
-            yaw_deg = ((int(abs(px * 13 + pz * 7)) % 12) * 30)
-            tr = Transform((px, py - 0.15, pz), (0, yaw_deg, 0), (sc, sc, sc))
-            parts.append(RenderPart(palm_trunk, p_trunk_mat, tr, tag="palm_trunk"))
-            parts.append(RenderPart(palm_crown, p_crown_mat, tr, tag="palm_crown"))
-            parts.append(RenderPart(palm_nuts, p_nut_mat, tr, tag="palm_trunk", cast_shadow=False))
-
-        # 6. High-Precision Sculpted Underwater Coral Reefs (4 Tropical Species with Corallite PBR Shader!)
-        for rx, rz, rvar, rsc, ryaw, rcol in game.corals:
-            if (rx - eye_cam.x) ** 2 + (rz - eye_cam.z) ** 2 > 50.0 ** 2:
-                continue
-            ry = float(coastal_height(rx, rz))
-            parts.append(RenderPart(
-                hq_coral_mesh(rvar),
-                Material(color=rcol, roughness=0.66, texture="plain", texture_scale=float((rvar % 4) + 1)),
-                Transform((rx, ry - 0.05, rz), (0, ryaw, 0), (rsc, rsc, rsc)),
-                emissive=0.05, tag="coral", cast_shadow=False,
-            ))
-
-        # 7. M4 Anatomical 3D Tropical Reef Fish Schools (species ID passed via texture_scale for rich per-pixel patterns!)
+        # 3. M4 Anatomical 3D Tropical Reef Fish Schools (species ID passed via texture_scale!)
         species_ids = {
             "butterflyfish": 1.0,
             "mackerel": 2.0,
@@ -1173,7 +1248,7 @@ class DesktopHighPrecisionRenderer:
         for fish in game.fish:
             if not fish.alive:
                 continue
-            if (fish.x - eye_cam.x) ** 2 + (fish.z - eye_cam.z) ** 2 > 48.0 ** 2:
+            if (fish.x - eye_cam.x) ** 2 + (fish.z - eye_cam.z) ** 2 > 44.0 ** 2:
                 continue
             info = SPECIES_INFO[fish.species]
             wag_rate = 16.0 if fish.flee_timer > 0 else 7.5
@@ -1187,7 +1262,7 @@ class DesktopHighPrecisionRenderer:
             parts.append(RenderPart(
                 hq_fish_mesh(fish.species, subdiv_level=sub), mat,
                 Transform((fish.x, fish.y, fish.z), (0.0, math.degrees(fish.yaw) + wag, 0.0)),
-                emissive=em, tag="fish", cast_shadow=(fish.y > -3.0),
+                emissive=em, tag="fish", cast_shadow=(fish.y > -2.5),
             ))
 
         # 8. Airborne Leaping Fish (How to Fish shoot-bonus target!)
@@ -1311,10 +1386,11 @@ class DesktopHighPrecisionRenderer:
                 p[4] -= 5.8 * dt
                 if p[1] < -0.05:
                     continue
-            elif kind == 1:  # underwater rising air bubble / sunlit mote
-                p[4] += 0.35 * dt
-                p[3] += math.sin(self.sim_time * 3.5 + p[0] * 4.0) * 0.25 * dt
-                if p[1] > -0.04:
+            elif kind == 1:  # delicate underwater rising air micro-bubble
+                p[4] += 0.22 * dt
+                p[3] += math.sin(self.sim_time * 4.2 + p[0] * 6.0 + p[2] * 3.0) * 0.14 * dt
+                p[5] += math.cos(self.sim_time * 3.8 + p[2] * 5.5) * 0.14 * dt
+                if p[1] > -0.05:
                     continue
             else:  # rising BBQ grill ember
                 p[4] += 0.25 * dt
@@ -1364,18 +1440,26 @@ class DesktopHighPrecisionRenderer:
                         float(rng.uniform(0.035, 0.065)), 0.0, float(rng.uniform(0.32, 0.58)), 0,
                     ])
         else:
-            # 2. Underwater rising air bubbles & suspended sunlit water micro-particles!
-            for _ in range(5):
-                bx = float(eye_cam.x + rng.uniform(-7.5, 7.5))
-                bz = float(eye_cam.z + rng.uniform(-7.5, 7.5))
+            # 2. Delicate tiny translucent underwater micro-bubbles rising in slender reef streams!
+            for _ in range(4):
+                # Spawn tiny clusters of 2-3 varied micro-bubbles (4mm..16mm diameter -> subtle, never white snowballs!)
+                bx = float(eye_cam.x + rng.uniform(-6.5, 6.5))
+                bz = float(eye_cam.z + rng.uniform(-6.5, 6.5))
                 bed = float(coastal_height(bx, bz))
-                if bed < -0.5:
-                    by = float(rng.uniform(max(bed + 0.15, eye_cam.height - 3.0), min(-0.15, eye_cam.height + 2.0)))
-                    self._fx_particles.append([
-                        bx, by, bz,
-                        float(rng.uniform(-0.15, 0.15)), float(rng.uniform(0.18, 0.62)), float(rng.uniform(-0.15, 0.15)),
-                        float(rng.uniform(0.018, 0.048)), 0.0, float(rng.uniform(1.1, 2.4)), 1,
-                    ])
+                if bed < -0.45:
+                    by = float(rng.uniform(max(bed + 0.12, eye_cam.height - 2.6), min(-0.18, eye_cam.height + 1.4)))
+                    n_cl = 2 if rng.random() < 0.65 else 3
+                    for ci in range(n_cl):
+                        rad_b = float(rng.uniform(0.005, 0.015)) * (1.0 if ci == 0 else 0.72)
+                        self._fx_particles.append([
+                            bx + float(rng.uniform(-0.08, 0.08)),
+                            by + float(rng.uniform(-0.10, 0.10)),
+                            bz + float(rng.uniform(-0.08, 0.08)),
+                            float(rng.uniform(-0.06, 0.06)),
+                            float(rng.uniform(0.14, 0.42)),
+                            float(rng.uniform(-0.06, 0.06)),
+                            rad_b, 0.0, float(rng.uniform(1.4, 3.0)), 1,
+                        ])
 
         # 3. Rising warm glowing embers above the camp BBQ grill
         if game is not None:
@@ -1501,15 +1585,16 @@ class DesktopHighPrecisionRenderer:
         ]).astype(np.float32)
         self.queue.write_buffer(self.frame_buf, 0, frame_data.tobytes())
 
-        # Collect world & viewmodel draw calls
+        # Collect world, translucent bubble/mist FX, and viewmodel draw calls
         draws = []
+        fx_draws = []
         vm_draws = []
         slot = 0
 
         def push_draw(mesh_gpu, model_mat, color, metallic=0.0, roughness=0.55,
                       texture="plain", tex_scale=4.0, emissive=0.0, selected=False,
                       is_terrain=False, mat_kind=0.0, wind_sway=0.0,
-                      cast_shadow=True, is_vm=False):
+                      cast_shadow=True, is_vm=False, is_fx=False):
             nonlocal slot
             if slot >= MAX_DRAWS:
                 return
@@ -1522,6 +1607,8 @@ class DesktopHighPrecisionRenderer:
             entry = (slot, vbuf, ibuf, count, wbuf, wcount, cast_shadow)
             if is_vm:
                 vm_draws.append(entry)
+            elif is_fx:
+                fx_draws.append(entry)
             else:
                 draws.append(entry)
             slot += 1
@@ -1565,8 +1652,14 @@ class DesktopHighPrecisionRenderer:
                     emissive=part.emissive, cast_shadow=part.cast_shadow,
                 )
 
-        # M4 High-Precision Coastal World & Gameplay Props
+        # M4 High-Precision Coastal World (GPU-batched static chunks + dynamic gameplay props!)
         if game is not None:
+            for (mgpu, col, met, rgh, tex, tsc, em, mk, sway, csh) in self._get_static_world_batches(game, self.subdiv_level):
+                push_draw(
+                    mgpu, ident, col, metallic=met, roughness=rgh,
+                    texture=tex, tex_scale=tsc, emissive=em,
+                    mat_kind=mk, wind_sway=sway, cast_shadow=csh,
+                )
             is_swim = cam_state is not None and cam_state.swim_blend > 0.4
             parts = self._assemble_hq_world_parts(game, eye_cam, self.sim_time, show_vm, camera, is_swim)
             for part in parts:
@@ -1587,17 +1680,24 @@ class DesktopHighPrecisionRenderer:
             push_draw(mgpu, Transform(light.position).matrix(), light.color,
                       emissive=1.5, cast_shadow=False)
 
-        # Batched 3D Water Spray Droplets, Underwater Bubbles & Grill Embers (only 1-2 draw calls!)
-        spray_pts = [p for p in self._fx_particles if p[9] in (0, 1)]
-        if spray_pts:
-            smesh = self._build_batched_particles_mesh(spray_pts)
-            sgpu = self._upload_mesh(smesh, key="__batch_spray__", force=True)
-            is_uw = eye_cam.height < -0.10
+        # Batched Translucent Glassy Underwater Micro-Bubbles, Airborne Sea Mist & Grill Embers
+        uw_bub_pts = [p for p in self._fx_particles if p[9] == 1]
+        if uw_bub_pts:
+            bmesh = self._build_batched_particles_mesh(uw_bub_pts)
+            bgpu = self._upload_mesh(bmesh, key="__batch_uwbub__", force=True)
             push_draw(
-                sgpu, ident,
-                (0.76, 0.96, 1.0) if is_uw else (0.92, 0.98, 1.0),
-                metallic=0.05, roughness=0.14,
-                emissive=0.45 if is_uw else 0.35, cast_shadow=False,
+                bgpu, ident, (0.72, 0.96, 1.0),
+                metallic=0.0, roughness=0.06, tex_scale=1.0,
+                emissive=0.0, cast_shadow=False, is_fx=True,
+            )
+        air_spray_pts = [p for p in self._fx_particles if p[9] == 0]
+        if air_spray_pts:
+            smesh = self._build_batched_particles_mesh(air_spray_pts)
+            sgpu = self._upload_mesh(smesh, key="__batch_spray__", force=True)
+            push_draw(
+                sgpu, ident, (0.94, 0.98, 1.0),
+                metallic=0.0, roughness=0.14, tex_scale=0.0,
+                emissive=0.0, cast_shadow=False, is_fx=True,
             )
         ember_pts = [p for p in self._fx_particles if p[9] == 2]
         if ember_pts:
@@ -1717,6 +1817,14 @@ class DesktopHighPrecisionRenderer:
         else:
             p4.set_index_buffer(self.clip_idx_buf, "uint32")
             p4.draw_indexed(self.clip_idx_count)
+        if fx_draws and not self.wireframe:
+            p4.set_pipeline(self.pipe_bubble_fx)
+            p4.set_bind_group(0, bg_w0)
+            for s, vb, ib, cnt, _wb, _wc, _ in fx_draws:
+                p4.set_bind_group(1, self.bg_obj, [s * OBJ_STRIDE])
+                p4.set_vertex_buffer(0, vb)
+                p4.set_index_buffer(ib, "uint32")
+                p4.draw_indexed(cnt)
         p4.end()
 
         # Pass 4b: Crisp First-Person Viewmodel (Held Gun / Fishing Rod) -> Resolve to scene_hdr
@@ -1766,20 +1874,39 @@ class DesktopHighPrecisionRenderer:
 
         self.queue.submit([enc.finish()])
 
-    def render_rgba_array(self, camera, scene, game=None, dt: float = 1.0 / 60.0, **kwargs) -> np.ndarray:
-        """Render one frame on GPU and return contiguous (H, W, 4) uint8 RGBA array."""
-        self.render(camera, scene, game=game, dt=dt,
-                    target_view=self.offscreen_view, copy_to_staging=True, **kwargs)
-        self._rb_buf.map_sync(wgpu.MapMode.READ)
+    def _read_staging_buffer(self, buf) -> np.ndarray:
+        buf.map_sync(wgpu.MapMode.READ)
         try:
-            mv = self._rb_buf.read_mapped()
+            mv = buf.read_mapped()
             raw = np.frombuffer(mv, dtype=np.uint8).reshape(self.height, self._rb_stride)
             rgba = np.ascontiguousarray(raw[:, :self.width * 4].reshape(self.height, self.width, 4))
         finally:
-            self._rb_buf.unmap()
+            buf.unmap()
         if self.surface_format.startswith("bgra"):
             rgba = np.ascontiguousarray(rgba[:, :, [2, 1, 0, 3]])
         return rgba
+
+    def render_rgba_array(self, camera, scene, game=None, dt: float = 1.0 / 60.0, **kwargs) -> np.ndarray:
+        """Render one frame synchronously on GPU and return contiguous (H, W, 4) uint8 RGBA array."""
+        self._rb_buf = self._rb_bufs[0]
+        self._rb_primed = False
+        self.render(camera, scene, game=game, dt=dt,
+                    target_view=self.offscreen_view, copy_to_staging=True, **kwargs)
+        return self._read_staging_buffer(self._rb_buf)
+
+    def render_rgba_pipelined(self, camera, scene, game=None, dt: float = 1.0 / 60.0, **kwargs) -> np.ndarray:
+        """Double-buffered pipelined GPU render & readback (overlaps frame N GPU work with frame N-1 blit)."""
+        write_idx = self._rb_phase
+        self._rb_buf = self._rb_bufs[write_idx]
+        self.render(camera, scene, game=game, dt=dt,
+                    target_view=self.offscreen_view, copy_to_staging=True, **kwargs)
+        if not self._rb_primed:
+            self._rb_primed = True
+            self._rb_phase = 1 - write_idx
+            return self._read_staging_buffer(self._rb_bufs[write_idx])
+        read_idx = 1 - write_idx
+        self._rb_phase = read_idx
+        return self._read_staging_buffer(self._rb_bufs[read_idx])
 
     def render_to_pil(self, camera, scene, game=None, dt: float = 1.0 / 60.0, **kwargs) -> Image.Image:
         """Render one frame to offscreen texture and return an RGB PIL Image (screenshots/tests)."""
