@@ -24,7 +24,7 @@ gui = ["glfw==2.11.0"]
 packages = ["stellar"]
 
 [tool.setuptools.package-data]
-stellar = ["caustics.png"]
+stellar = ["caustics.png", "NotoSansCJKsc-Regular.otf", "OFL-NotoSansCJK.txt"]
 
 [tool.ruff]
 line-length = 120

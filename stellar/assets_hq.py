@@ -101,49 +101,50 @@ def _fast_midpoint_subdivide_sphere(mesh: Mesh) -> Mesh:
 
 def compute_creased_normals(positions: np.ndarray, faces: np.ndarray, uvs: np.ndarray,
                             crease_deg: float = 30.0) -> Mesh:
-    """Split normals across sharp dihedral ridges (> crease_deg) for crisp hard-edged stone facets.
-
-    Vectorized corner-group accumulation preserves exact triangle count while running in <5ms
-    even on high-density 5,000+ face sculpted geological rocks.
-    """
+    """Share area-weighted normals across smooth edges and split sharp ridges."""
     pos = np.asarray(positions, dtype=np.float32)
     tri = np.asarray(faces, dtype=np.int32)
     uv = np.asarray(uvs, dtype=np.float32)
-    nf = len(tri)
+    flat = tri.ravel()
+    corners = np.arange(flat.size, dtype=np.int32).reshape(-1, 3)
+    face_normals = np.cross(pos[tri[:, 1]] - pos[tri[:, 0]], pos[tri[:, 2]] - pos[tri[:, 0]])
+    lengths = np.linalg.norm(face_normals, axis=1)
+    unit = face_normals / np.maximum(lengths[:, None], 1e-8)
 
-    v0, v1, v2 = pos[tri[:, 0]], pos[tri[:, 1]], pos[tri[:, 2]]
-    fn_raw = np.cross(v1 - v0, v2 - v0)
-    fn_len = np.maximum(np.linalg.norm(fn_raw, axis=1, keepdims=True), 1e-8)
-    fn_unit = fn_raw / fn_len
+    # Sort each directed edge by vertex ID while retaining its matching corner IDs.
+    edges = np.stack((tri, np.roll(tri, -1, axis=1)), axis=-1).reshape(-1, 2)
+    edge_corners = np.stack((corners, np.roll(corners, -1, axis=1)), axis=-1).reshape(-1, 2)
+    flipped = edges[:, 0] > edges[:, 1]
+    edges[flipped] = edges[flipped, ::-1]
+    edge_corners[flipped] = edge_corners[flipped, ::-1]
+    order = np.lexsort((edges[:, 1], edges[:, 0]))
+    _, first, counts = np.unique(edges[order], axis=0, return_index=True, return_counts=True)
+    shared = first[counts == 2]
+    left = order[shared]
+    right = order[shared + 1]
+    f0, f1 = left // 3, right // 3
+    smooth = (lengths[f0] > 1e-8) & (lengths[f1] > 1e-8)
+    smooth &= np.einsum("ij,ij->i", unit[f0], unit[f1]) >= math.cos(math.radians(crease_deg))
 
-    # Fast vertex-incident corner grouping via argsort (no slow Python append loops!)
-    flat_v = tri.ravel()
-    corner_f = np.repeat(np.arange(nf, dtype=np.int32), 3)
-    order = np.argsort(flat_v, kind="mergesort")
-    sv = flat_v[order]
-    sf = corner_f[order]
-    splits = np.flatnonzero(np.diff(sv)) + 1
-    starts = np.concatenate(([0], splits))
-    ends = np.concatenate((splits, [len(sv)]))
+    # Face corners on the same smooth fan must use one averaged normal.
+    groups = list(range(flat.size))
 
-    cos_thresh = math.cos(math.radians(crease_deg))
-    out_pos = pos[flat_v].copy()
-    out_uv = uv[flat_v].copy()
-    out_nrm = np.empty((nf * 3, 3), dtype=np.float32)
+    def root(corner):
+        while groups[corner] != corner:
+            groups[corner] = groups[groups[corner]]
+            corner = groups[corner]
+        return corner
 
-    for s, e in zip(starts, ends):
-        c_idx = order[s:e]
-        f_idx = sf[s:e]
-        fu = fn_unit[f_idx]
-        fr = fn_raw[f_idx]
-        # Pairwise dot matrix among the ~6 faces sharing this vertex (tiny 6x6 matmul!)
-        mask = (fu @ fu.T) >= cos_thresh
-        acc = mask.astype(np.float32) @ fr
-        alen = np.linalg.norm(acc, axis=1, keepdims=True)
-        out_nrm[c_idx] = np.where(alen > 1e-8, acc / np.maximum(alen, 1e-8), fu)
-
-    out_faces = np.arange(nf * 3, dtype=np.int32).reshape(nf, 3)
-    return Mesh(out_pos, out_nrm, out_uv, out_faces)
+    for a, b in zip(edge_corners[left[smooth]].ravel(), edge_corners[right[smooth]].ravel()):
+        groups[root(int(a))] = root(int(b))
+    group_ids = np.fromiter((root(i) for i in range(flat.size)), dtype=np.int32, count=flat.size)
+    sums = np.zeros((flat.size, 3), dtype=np.float32)
+    np.add.at(sums, group_ids, np.repeat(face_normals, 3, axis=0))
+    normals = sums[group_ids]
+    sizes = np.linalg.norm(normals, axis=1, keepdims=True)
+    fallback = np.repeat(unit, 3, axis=0)
+    normals = np.where(sizes > 1e-8, normals / np.maximum(sizes, 1e-8), fallback)
+    return Mesh(pos[flat], normals, uv[flat], corners)
 
 
 def _sculpt_geological_rock(mesh: Mesh, sx=1.0, sy=1.0, sz=1.0, seed=17, stack=False) -> Mesh:

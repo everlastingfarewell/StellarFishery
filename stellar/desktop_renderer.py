@@ -23,6 +23,7 @@ Unifies all four graphical milestones into one real-time 60fps desktop pipeline:
         and detailed first-person weapons & flexing fishing rod.
 """
 import math
+from dataclasses import replace
 from pathlib import Path
 import time
 
@@ -48,6 +49,7 @@ from .assets_hq import (
     hq_weapon_parts,
     hq_worktable_parts,
 )
+from .camera_collision import MeshVolume, component_bounds, constrain_eye, mesh_bounds, occluding_scenery, visible_index_ranges
 from .character import build_character_parts
 from .config import CONTACT_THICKNESS, DENSITY, DT, DX, N, SHADERS, SPEED
 from .game import SPECIES_INFO, RenderPart, _cached, _transform_mesh, build_fishing_line_parts, merge_meshes
@@ -135,71 +137,23 @@ def tropical_shore_x(z):
 
 
 def coastal_height(x, z):
-    """High-precision multi-tier tropical beach & offshore reef bathymetry.
-
-    Zones relative to curved waterline d = x - tropical_shore_x(z):
-      - Offshore seabed (d > 0): gentle turquoise reef shelf -> deeper offshore channel
-      - Wet swash foreshore (-6.5 <= d <= 0): gentle ~4.2 deg slope for dramatic 3.5-5m wave run-up
-      - Wide dry beach dunes (-23.0 <= d < -6.5): 16.5m open golden sand with real +-0.35m rolling hollows
-      - Inland jungle terrace (d < -23.0): rises smoothly to +4.6m tropical palm/banyan grove
-    Flattens gently around cabin (-22, -10), camp (-15.5, -9.2) & pier entrance (-7.2, -12).
-    """
+    """Return terrain height along the sea-to-land profile at each shoreline section."""
     xa = np.asarray(x, dtype=np.float32)
     za = np.asarray(z, dtype=np.float32)
-    shore = tropical_shore_x(za)
-    d = xa - shore  # <0 inland (land), >0 offshore (ocean)
+    offshore = xa - tropical_shore_x(za)
+    inland = np.maximum(-offshore, 0.0)
 
-    # 1. Piecewise C1-smooth multi-tier coastal elevation profile
-    # Offshore: gentle shallow shelf (0.145) deepening to 0.24 beyond 10m offshore
-    sea_depth = -(0.145 * np.maximum(d, 0.0) + 0.095 * np.maximum(d - 10.0, 0.0))
-
-    # Onshore: gentle 4.2 deg swash ramp (0..6.5m), wide gently rising dry beach (6.5..23m), inland jungle ridge (>23m)
-    inland = np.maximum(-d, 0.0)
+    # The shelf deepens seaward. Each land tier rises until the inland terrace.
+    # Keep sand ripples in the material so the terrain cannot trap water in hollows.
+    sea_depth = -0.145 * offshore - 0.095 * np.maximum(offshore - 10.0, 0.0)
     swash_ramp = 0.073 * np.minimum(inland, 6.5)
     dry_beach = 0.074 * np.clip(inland - 6.5, 0.0, 16.5)
     jungle_rise = 0.185 * np.maximum(inland - 23.0, 0.0)
-    land_h = np.minimum(swash_ramp + dry_beach + jungle_rise, 4.6)
-    base = np.where(d >= 0.0, sea_depth, land_h).astype(np.float32)
-
-    # 2. Soft rolling dry-beach sand pillows + wave-swept braided coastal seabed sandbars!
-    # Dry beach: broad, silky-smooth wind-drifted pillows (soft sand contours, never noisy bumps).
-    # Shallow seabed: fluid current-sculpted sandbars & sinuous interweaving ridges right from d = 0.15m!
-    dry_mask = np.clip((inland - 3.2) / 4.0, 0.0, 1.0) * np.clip((28.0 - inland) / 5.5, 0.0, 1.0)
-    sea_mask = np.clip((d - 0.12) / 1.4, 0.0, 1.0) * np.clip((28.0 - d) / 10.0, 0.0, 1.0)
-
-    dune_macro = (
-        0.44 * np.sin(xa * 0.17 + za * 0.10 + 0.4) * np.cos(za * 0.13 - xa * 0.07)
-        + 0.26 * np.sin(xa * 0.34 - za * 0.24 + 1.1)
-    )
-    sand_bowls = (
-        0.15 * np.cos(xa * 0.62 + za * 0.52) * np.sin(xa * 0.42 - za * 0.48)
-        + 0.032 * np.sin(xa * 1.15 - za * 1.02)
-    )
-    foreshore_cusp = 0.055 * np.sin(za * 0.31 + 1.2) * np.exp(-((inland - 3.0) / 3.2) ** 2)
-
-    # Wave-formed braided seabed undulations (swept parallel to curved shoreline with fluid phase warp!)
-    sb_warp = 1.65 * np.sin(za * 0.19 + xa * 0.12 + 0.6) + 0.85 * np.cos(za * 0.41 - xa * 0.21)
-    bar1 = 0.16 * np.sin(d * 0.78 + sb_warp) * (0.65 + 0.35 * np.cos(za * 0.16 - d * 0.22))
-    bar2 = 0.095 * np.sin(d * 1.55 - za * 0.28 + sb_warp * 0.72)
-    bar3 = 0.048 * np.cos(d * 2.75 + za * 0.52 - sb_warp * 0.55)
-    seabed_bars = (bar1 + bar2 + bar3) * sea_mask
-
-    undul = (dune_macro + sand_bowls) * (0.14 + 0.86 * dry_mask) + foreshore_cusp + seabed_bars
-
-    # 3. Flatten smoothly around cabin (-22, -10), camp (-15.5, -9.2) & pier landward ramp (-7.2, -12)
-    d_cabin = np.hypot(xa + 22.0, za + 10.0)
-    d_camp = np.hypot(xa + 15.5, za + 9.2)
-    d_pier = np.hypot(xa + 7.2, za + 12.0)
-    camp_mask = (
-        np.clip((d_cabin - 3.8) / 3.8, 0.0, 1.0)
-        * np.clip((d_camp - 3.4) / 3.6, 0.0, 1.0)
-        * np.clip((d_pier - 2.2) / 3.4, 0.0, 1.0)
-    )
-    out = base + (undul * camp_mask).astype(np.float32)
-    # Keep wet waterline clean so gentle swash ramp never forms stray dry puddles below 0
+    land_height = np.minimum(swash_ramp + dry_beach + jungle_rise, 4.6)
+    height = np.where(offshore >= 0.0, sea_depth, land_height).astype(np.float32)
     if np.isscalar(x) and np.isscalar(z):
-        return float(out)
-    return out
+        return float(height)
+    return height
 
 
 def build_adaptive_coast_mesh(cx: float, cz: float, cells: int = 224) -> Mesh:
@@ -407,6 +361,11 @@ class DesktopHighPrecisionRenderer:
         self._mesh_cache = {}
         self._subdiv_scene_cache = {}
         self._static_world_key = None
+        self._static_camera_bounds = []
+        self._static_camera_volumes = []
+        self._camera_mesh_volumes = {}
+        self._previous_eye = None
+        self._previous_eye_anchor = None
         self._static_world_batches = []
         self._terrain_center = None
         self._terrain_gpu = None
@@ -718,7 +677,7 @@ class DesktopHighPrecisionRenderer:
              "buffer": {"type": "read-only-storage"}},
             {"binding": 3, "visibility": wgpu.ShaderStage.VERTEX,
              "buffer": {"type": "read-only-storage"}},
-            {"binding": 4, "visibility": wgpu.ShaderStage.VERTEX,
+            {"binding": 4, "visibility": wgpu.ShaderStage.VERTEX | wgpu.ShaderStage.FRAGMENT,
              "buffer": {"type": "read-only-storage"}},
             {"binding": 5, "visibility": wgpu.ShaderStage.VERTEX,
              "buffer": {"type": "read-only-storage"}},
@@ -1109,15 +1068,54 @@ class DesktopHighPrecisionRenderer:
         if key == self._static_world_key:
             return self._static_world_batches
 
-        batches = []  # list of (mesh_gpu, color, metallic, roughness, texture, tex_scale, emissive, mat_kind, sway, cast_shadow)
+        batches = []
+        camera_bounds = []
+        camera_volumes = []
+        mesh_groups = {}
         cx, cz = game.cabin_pos
+
+        def bake_blocker(mesh, transform, *, split=False, sway=0.0):
+            baked = _bake_world_mesh(mesh, transform)
+            group_start = len(camera_bounds)
+            if split:
+                bounds, face_groups = component_bounds(baked)
+                camera_bounds.extend(bounds)
+                order = np.argsort(face_groups, kind="stable")
+                baked.faces = baked.faces[order]
+                ids, starts, counts = np.unique(face_groups[order], return_index=True, return_counts=True)
+                groups = np.column_stack((starts * 3, (starts + counts) * 3, ids + group_start))
+                camera_volumes.extend([()] * len(bounds))
+                for group, start, count in zip(ids, starts, counts):
+                    camera_volumes[group_start + group] = ((MeshVolume(baked, baked.faces[start:start + count]), None),)
+            else:
+                padding = 0.08 * sway
+                camera_bounds.append(np.stack((
+                    baked.positions.min(axis=0) - padding,
+                    baked.positions.max(axis=0) + padding,
+                )))
+                groups = np.array([[0, baked.faces.size, group_start]])
+                camera_volumes.append(((MeshVolume(baked, sway=sway), None),))
+            mesh_groups[id(baked)] = groups
+            return baked
+
+        def merge_blockers(meshes):
+            merged = merge_meshes(meshes)
+            offset = 0
+            ranges = []
+            for mesh in meshes:
+                groups = mesh_groups[id(mesh)].copy()
+                groups[:, :2] += offset
+                ranges.append(groups)
+                offset += mesh.faces.size
+            mesh_groups[id(merged)] = np.concatenate(ranges)
+            return merged
 
         def add_batch(mesh, mat, tag, emissive=0.0, cast_shadow=True, cache_tag=None):
             mgpu = self._upload_mesh(mesh, key=cache_tag, force=(cache_tag is not None))
             mk, sway = _mat_kind_and_sway(tag)
             batches.append((
                 mgpu, mat.color, mat.metallic, mat.roughness,
-                mat.texture, mat.texture_scale, emissive, mk, sway, cast_shadow,
+                mat.texture, mat.texture_scale, emissive, mk, sway, cast_shadow, mesh_groups[id(mesh)],
             ))
 
         # 1. Static Camp Architecture (Cabin excluding dynamic door, Pier, Grill, Worktable, Crate, Board)
@@ -1135,19 +1133,19 @@ class DesktopHighPrecisionRenderer:
         bx, bz = game.board_pos
         static_arch.extend(hq_board_parts(bx, bz, float(coastal_height(bx, bz))))
         for idx, p in enumerate(static_arch):
-            add_batch(_bake_world_mesh(p.mesh, p.transform), p.material, p.tag,
+            add_batch(bake_blocker(p.mesh, p.transform, split=True), p.material, p.tag,
                       emissive=p.emissive, cast_shadow=p.cast_shadow, cache_tag=f"__st_arch_{idx}")
 
         # 2. All Coastal Rocks & Sea Stacks -> 1 single GPU draw call!
         rock_meshes = []
         for rx, rz, rsc, ryaw, rvar in game.rocks:
             ry = float(coastal_height(rx, rz))
-            rock_meshes.append(_bake_world_mesh(
+            rock_meshes.append(bake_blocker(
                 hq_rock_mesh(rvar, subdiv_level=sub),
                 Transform((rx, ry - 0.35, rz), (0, ryaw, 0), (rsc, rsc, rsc)),
             ))
         if rock_meshes:
-            add_batch(merge_meshes(rock_meshes), Material(color=(0.48, 0.49, 0.50), roughness=0.86, texture="plain"),
+            add_batch(merge_blockers(rock_meshes), Material(color=(0.48, 0.49, 0.50), roughness=0.86, texture="plain"),
                       "rock", cast_shadow=True, cache_tag=f"__st_rocks_s{sub}")
 
         # 3. Entire 100% Tropical Forest + Upper-Beach Coconut Palms -> ONLY 8 GPU draw calls!
@@ -1161,17 +1159,17 @@ class DesktopHighPrecisionRenderer:
             fy = float(coastal_height(fx, fz))
             tr = Transform((fx, fy - 0.12, fz), (0, fyaw, 0), (fsc, fsc, fsc))
             if kind == "palm_grove":
-                buckets["palm_t"].append(_bake_world_mesh(palm_trunk, tr))
-                buckets["palm_c"].append(_bake_world_mesh(palm_crown, tr))
-                buckets["palm_n"].append(_bake_world_mesh(palm_nuts, tr))
+                buckets["palm_t"].append(bake_blocker(palm_trunk, tr, sway=0.08))
+                buckets["palm_c"].append(bake_blocker(palm_crown, tr, sway=1.0))
+                buckets["palm_n"].append(bake_blocker(palm_nuts, tr))
             elif kind == "broadleaf":
-                buckets["banyan_t"].append(_bake_world_mesh(f_trunk, tr))
-                buckets["banyan_c"].append(_bake_world_mesh(f_canopy, tr))
+                buckets["banyan_t"].append(bake_blocker(f_trunk, tr, sway=0.08))
+                buckets["banyan_c"].append(bake_blocker(f_canopy, tr, sway=1.0))
             elif kind == "pine":
-                buckets["ban_t"].append(_bake_world_mesh(p_trunk, tr))
-                buckets["ban_c"].append(_bake_world_mesh(p_needles, tr))
+                buckets["ban_t"].append(bake_blocker(p_trunk, tr, sway=0.08))
+                buckets["ban_c"].append(bake_blocker(p_needles, tr, sway=1.0))
             else:
-                buckets["bush"].append(_bake_world_mesh(bush_m, tr))
+                buckets["bush"].append(bake_blocker(bush_m, tr, sway=1.0))
 
         for px, pz, size in palms(-18.0, -12.0, 72):
             if px > -14.0 or math.hypot(px - cx, pz - cz) < 5.6:
@@ -1180,9 +1178,9 @@ class DesktopHighPrecisionRenderer:
             sc = size / 11.2
             yaw_deg = ((int(abs(px * 13 + pz * 7)) % 12) * 30)
             tr = Transform((px, py - 0.15, pz), (0, yaw_deg, 0), (sc, sc, sc))
-            buckets["palm_t"].append(_bake_world_mesh(palm_trunk, tr))
-            buckets["palm_c"].append(_bake_world_mesh(palm_crown, tr))
-            buckets["palm_n"].append(_bake_world_mesh(palm_nuts, tr))
+            buckets["palm_t"].append(bake_blocker(palm_trunk, tr, sway=0.08))
+            buckets["palm_c"].append(bake_blocker(palm_crown, tr, sway=1.0))
+            buckets["palm_n"].append(bake_blocker(palm_nuts, tr))
 
         foliage_specs = [
             ("palm_t", Material(color=(0.56, 0.42, 0.28), roughness=0.86, texture="grain", texture_scale=5.0), "palm_trunk", True),
@@ -1196,38 +1194,34 @@ class DesktopHighPrecisionRenderer:
         ]
         for bkey, mat, tag, csh in foliage_specs:
             if buckets[bkey]:
-                add_batch(merge_meshes(buckets[bkey]), mat, tag, cast_shadow=csh, cache_tag=f"__st_{bkey}_s{sub}")
+                add_batch(merge_blockers(buckets[bkey]), mat, tag, cast_shadow=csh, cache_tag=f"__st_{bkey}_s{sub}")
 
         # 4. All Underwater Coral Reefs grouped by (variant, color) -> ~15 GPU draw calls!
         coral_groups = {}
         for rx, rz, rvar, rsc, ryaw, rcol in game.corals:
             ry = float(coastal_height(rx, rz))
             gk = (rvar % 4, tuple(round(c, 3) for c in rcol))
-            coral_groups.setdefault(gk, []).append(_bake_world_mesh(
+            coral_groups.setdefault(gk, []).append(bake_blocker(
                 hq_coral_mesh(rvar), Transform((rx, ry - 0.05, rz), (0, ryaw, 0), (rsc, rsc, rsc)),
             ))
         for gi, ((cv, rcol), mlist) in enumerate(coral_groups.items()):
             add_batch(
-                merge_meshes(mlist),
+                merge_blockers(mlist),
                 Material(color=rcol, roughness=0.66, texture="plain", texture_scale=float(cv + 1)),
                 "coral", emissive=0.05, cast_shadow=False, cache_tag=f"__st_coral_{gi}",
             )
 
         self._static_world_key = key
         self._static_world_batches = batches
+        self._static_camera_bounds = camera_bounds
+        self._static_camera_volumes = camera_volumes
         return batches
 
-    def _assemble_hq_world_parts(self, game, eye_cam, sim_time, include_viewmodel, player_cam, swimming):
+    def _assemble_hq_world_parts(self, game, eye_cam, sim_time, include_viewmodel, player_cam, swimming, doors):
         """Assemble dynamic gameplay world parts (cabin door, fish, food, projectiles, rod/weapons)."""
-        parts = []
+        parts = list(doors)
         p_cam = player_cam if player_cam is not None else eye_cam
         sub = self.subdiv_level
-
-        # 1. Dynamic swinging Cabin Door (2 parts)
-        cx, cz = game.cabin_pos
-        for p in hq_cabin_parts(cx, cz, float(coastal_height(cx, cz)), game.door_open):
-            if p.tag == "cabin_door":
-                parts.append(p)
 
         # 2. Dynamic Cooked Food Dishes on worktable
         from .game import RECIPES
@@ -1524,7 +1518,8 @@ class DesktopHighPrecisionRenderer:
                highlight_selected: bool = False, show_light: bool = False,
                target_view=None, copy_to_staging: bool = False):
         """Execute the full 6-pass desktop high-precision Vulkan/OpenGL frame."""
-        if cam_state is not None and cam_state.initialized:
+        track_eye = cam_state is not None and cam_state.initialized
+        if track_eye:
             eye_cam = cam_state.eye_camera(camera)
             show_char = cam_state.boom_blend > 0.14
             show_vm = cam_state.boom_blend < 0.35
@@ -1532,6 +1527,84 @@ class DesktopHighPrecisionRenderer:
             eye_cam = camera
             show_char = False
             show_vm = not third_person
+
+        bounds = []
+        volumes = []
+        static_batches, doors = (), ()
+        door_group = None
+
+        def instance_volume(mesh, transform):
+            if abs(np.linalg.det(transform[:3, :3])) < 1e-12:
+                return ()
+            key = id(mesh)
+            if key not in self._camera_mesh_volumes:
+                if len(self._camera_mesh_volumes) >= 256:
+                    self._camera_mesh_volumes.clear()
+                self._camera_mesh_volumes[key] = MeshVolume(mesh)
+            return ((self._camera_mesh_volumes[key], np.linalg.inv(transform)),)
+
+        if game is not None:
+            static_batches = self._get_static_world_batches(game, self.subdiv_level)
+            bounds.extend(self._static_camera_bounds)
+            if third_person:
+                volumes.extend(self._static_camera_volumes)
+            cx, cz = game.cabin_pos
+            doors = tuple(p for p in hq_cabin_parts(cx, cz, float(coastal_height(cx, cz)), game.door_open)
+                          if p.tag == "cabin_door")
+            if doors:
+                door_group = len(bounds)
+                door_bounds = np.asarray([mesh_bounds(door.mesh, door.transform.matrix()) for door in doors])
+                bounds.append(np.stack((door_bounds[:, 0].min(axis=0), door_bounds[:, 1].max(axis=0))))
+                if third_person:
+                    volumes.append(tuple(volume for door in doors
+                                         for volume in instance_volume(door.mesh, door.transform.matrix())))
+
+        # Use the same subdivided mesh and transform for drawing and camera blocking.
+        scene_draws = []
+        for obj in scene.objects:
+            mesh = obj.mesh
+            if self.subdiv_level > 0 and obj.primitive in ("cube", "sphere", "cylinder", "cone", "prism", "frustum"):
+                ck = (id(mesh), self.subdiv_level)
+                sm = self._subdiv_scene_cache.get(ck)
+                if sm is None:
+                    sm = loop_subdivide(mesh, levels=self.subdiv_level,
+                                        crease_angle_deg=180.0 if obj.primitive == "sphere" else 72.0)
+                    self._subdiv_scene_cache[ck] = sm
+                mesh = sm
+            transform = obj.transform.matrix()
+            group = None
+            if len(mesh.faces):
+                group = len(bounds)
+                bounds.append(mesh_bounds(mesh, transform))
+                if third_person:
+                    volumes.append(instance_volume(mesh, transform))
+            scene_draws.append((obj, mesh, transform, group))
+
+        fov_y = float(cam_state.fov_y) if cam_state is not None else 60.0
+        near = 0.14
+        half_h = near * math.tan(math.radians(fov_y) * 0.5)
+        half_w = half_h * self.width / self.height
+        clearance = math.sqrt(near * near + half_h * half_h + half_w * half_w) + 0.015
+        anchor = np.array((camera.x, camera.height, camera.z))
+        desired = (eye_cam.x, eye_cam.height, eye_cam.z)
+        occluded = None
+        if third_person:
+            time_at_draw = self.sim_time + float(np.clip(dt, 0.0, 0.05))
+            occluded = occluding_scenery(desired, bounds, volumes, time_at_draw,
+                                         SEA_PRESETS[self.sea_preset_idx]["wind_factor"])
+            self._previous_eye = self._previous_eye_anchor = None
+        else:
+            previous = None
+            if track_eye and self._previous_eye_anchor is not None:
+                if np.linalg.norm(anchor - self._previous_eye_anchor) < 2.0:
+                    previous = self._previous_eye
+            max_eye_step = 12.0 * min(dt, 0.05) if dt > 0.0 else None
+            eye = constrain_eye(anchor, desired, bounds, coastal_height, clearance, previous, max_eye_step)
+            self._previous_eye = eye if track_eye else None
+            self._previous_eye_anchor = anchor if track_eye else None
+            eye_cam = replace(eye_cam, x=float(eye[0]), height=float(eye[1]), z=float(eye[2]))
+            if show_char and np.linalg.norm(eye - anchor) < 0.75:
+                show_char, show_vm = False, True
 
         self._ensure_terrain_and_bathymetry(eye_cam)
         self._inject_gameplay_contacts(camera, cam_state, game)
@@ -1546,8 +1619,7 @@ class DesktopHighPrecisionRenderer:
         sn = float(np.linalg.norm(sun))
         sun = sun / sn if sn > 1e-6 else np.array([0.42, 0.78, -0.46], np.float32)
 
-        fov_y = float(cam_state.fov_y) if cam_state is not None else 60.0
-        vp, inv_vp, right, up, fwd = reversed_z_view_proj(eye_cam, self.width, self.height, fov_y_deg=fov_y)
+        vp, inv_vp, right, up, fwd = reversed_z_view_proj(eye_cam, self.width, self.height, fov_y_deg=fov_y, near=near)
         csm_near_ctr = np.array([eye_cam.x + fwd[0] * 7.5, 0.0, eye_cam.z + fwd[2] * 7.5], np.float32)
         csm_far_ctr = np.array([eye_cam.x + fwd[0] * 26.0, 0.0, eye_cam.z + fwd[2] * 26.0], np.float32)
         near_vp = csm_light_vp(sun, csm_near_ctr, extent=18.0)
@@ -1594,23 +1666,19 @@ class DesktopHighPrecisionRenderer:
         def push_draw(mesh_gpu, model_mat, color, metallic=0.0, roughness=0.55,
                       texture="plain", tex_scale=4.0, emissive=0.0, selected=False,
                       is_terrain=False, mat_kind=0.0, wind_sway=0.0,
-                      cast_shadow=True, is_vm=False, is_fx=False):
+                      cast_shadow=True, is_vm=False, is_fx=False, index_ranges=None):
             nonlocal slot
-            if slot >= MAX_DRAWS:
+            if slot >= MAX_DRAWS or index_ranges == []:
                 return
-            vbuf, ibuf, count, wbuf, wcount = mesh_gpu
+            vbuf, ibuf, count, wbuf, _ = mesh_gpu
             row = self._obj_staging[slot]
             row[:16] = model_mat.T.ravel()
             row[16:20] = (color[0], color[1], color[2], emissive)
             row[20:24] = (metallic, roughness, TEX_IDS.get(texture, 0.0), tex_scale)
             row[24:28] = (1.0 if selected else 0.0, 1.0 if is_terrain else 0.0, mat_kind, wind_sway)
-            entry = (slot, vbuf, ibuf, count, wbuf, wcount, cast_shadow)
-            if is_vm:
-                vm_draws.append(entry)
-            elif is_fx:
-                fx_draws.append(entry)
-            else:
-                draws.append(entry)
+            entries = vm_draws if is_vm else fx_draws if is_fx else draws
+            for start, length in (index_ranges if index_ranges is not None else ((0, count),)):
+                entries.append((slot, vbuf, ibuf, length, wbuf, cast_shadow, start))
             slot += 1
 
         ident = np.eye(4, dtype=np.float32)
@@ -1618,19 +1686,13 @@ class DesktopHighPrecisionRenderer:
         push_draw(self._terrain_gpu, ident, (0.78, 0.70, 0.50), roughness=0.85, is_terrain=True, cast_shadow=False)
 
         # User-created Scene Objects (with live Loop Subdivision demo support on primitives!)
-        for i, obj in enumerate(scene.objects):
-            mesh = obj.mesh
-            if self.subdiv_level > 0 and obj.primitive in ("cube", "sphere", "cylinder", "cone", "prism", "frustum"):
-                ck = (id(mesh), self.subdiv_level)
-                sm = self._subdiv_scene_cache.get(ck)
-                if sm is None:
-                    sm = loop_subdivide(mesh, levels=self.subdiv_level, crease_angle_deg=180.0 if obj.primitive == "sphere" else 72.0)
-                    self._subdiv_scene_cache[ck] = sm
-                mesh = sm
+        for i, (obj, mesh, transform, group) in enumerate(scene_draws):
+            if occluded is not None and group is not None and occluded[group]:
+                continue
             mgpu = self._upload_mesh(mesh)
             mat = obj.material
             push_draw(
-                mgpu, obj.transform.matrix(), mat.color,
+                mgpu, transform, mat.color,
                 metallic=mat.metallic, roughness=mat.roughness,
                 texture=mat.texture, tex_scale=mat.texture_scale,
                 selected=(highlight_selected and i == scene.selected),
@@ -1654,14 +1716,17 @@ class DesktopHighPrecisionRenderer:
 
         # M4 High-Precision Coastal World (GPU-batched static chunks + dynamic gameplay props!)
         if game is not None:
-            for (mgpu, col, met, rgh, tex, tsc, em, mk, sway, csh) in self._get_static_world_batches(game, self.subdiv_level):
+            for (mgpu, col, met, rgh, tex, tsc, em, mk, sway, csh, groups) in static_batches:
+                ranges = None if occluded is None else visible_index_ranges(mgpu[2], groups, occluded)
                 push_draw(
                     mgpu, ident, col, metallic=met, roughness=rgh,
                     texture=tex, tex_scale=tsc, emissive=em,
-                    mat_kind=mk, wind_sway=sway, cast_shadow=csh,
+                    mat_kind=mk, wind_sway=sway, cast_shadow=csh, index_ranges=ranges,
                 )
             is_swim = cam_state is not None and cam_state.swim_blend > 0.4
-            parts = self._assemble_hq_world_parts(game, eye_cam, self.sim_time, show_vm, camera, is_swim)
+            if occluded is not None and door_group is not None and occluded[door_group]:
+                doors = ()
+            parts = self._assemble_hq_world_parts(game, eye_cam, self.sim_time, show_vm, camera, is_swim, doors)
             for part in parts:
                 mgpu = self._upload_mesh(part.mesh)
                 mat = part.material
@@ -1720,13 +1785,13 @@ class DesktopHighPrecisionRenderer:
                 )
                 sp.set_pipeline(csm_pipe)
                 sp.set_bind_group(0, self.bg_csm0)
-                for s, vb, ib, cnt, _wb, _wc, cast_sh in draws:
+                for s, vb, ib, cnt, _wb, cast_sh, start in draws:
                     if not cast_sh:
                         continue
                     sp.set_bind_group(1, self.bg_obj, [s * OBJ_STRIDE])
                     sp.set_vertex_buffer(0, vb)
                     sp.set_index_buffer(ib, "uint32")
-                    sp.draw_indexed(cnt)
+                    sp.draw_indexed(cnt, first_index=start)
                 sp.end()
 
         # Pass 2: 4x MSAA Opaque HDR + G-Buffer (Sky + Sand/Seabed + World)
@@ -1750,15 +1815,15 @@ class DesktopHighPrecisionRenderer:
 
         op.set_pipeline(self.pipe_opaque_wire if self.wireframe else self.pipe_opaque)
         op.set_bind_group(0, bg_w0)
-        for s, vb, ib, cnt, wb, wcnt, _ in draws:
+        for s, vb, ib, cnt, wb, _, start in draws:
             op.set_bind_group(1, self.bg_obj, [s * OBJ_STRIDE])
             op.set_vertex_buffer(0, vb)
             if self.wireframe:
                 op.set_index_buffer(wb, "uint32")
-                op.draw_indexed(wcnt)
+                op.draw_indexed(cnt * 2, first_index=start * 2)
             else:
                 op.set_index_buffer(ib, "uint32")
-                op.draw_indexed(cnt)
+                op.draw_indexed(cnt, first_index=start)
         op.end()
 
         # Pass 3: Half-Res SSAO + Depth-Aware Bilateral Blur + Apply onto 1x opaque_color
@@ -1820,11 +1885,11 @@ class DesktopHighPrecisionRenderer:
         if fx_draws and not self.wireframe:
             p4.set_pipeline(self.pipe_bubble_fx)
             p4.set_bind_group(0, bg_w0)
-            for s, vb, ib, cnt, _wb, _wc, _ in fx_draws:
+            for s, vb, ib, cnt, _wb, _, start in fx_draws:
                 p4.set_bind_group(1, self.bg_obj, [s * OBJ_STRIDE])
                 p4.set_vertex_buffer(0, vb)
                 p4.set_index_buffer(ib, "uint32")
-                p4.draw_indexed(cnt)
+                p4.draw_indexed(cnt, first_index=start)
         p4.end()
 
         # Pass 4b: Crisp First-Person Viewmodel (Held Gun / Fishing Rod) -> Resolve to scene_hdr
@@ -1843,11 +1908,11 @@ class DesktopHighPrecisionRenderer:
             )
             p4b.set_pipeline(self.pipe_viewmodel)
             p4b.set_bind_group(0, bg_w0)
-            for s, vb, ib, cnt, _wb, _wc, _ in vm_draws:
+            for s, vb, ib, cnt, _wb, _, start in vm_draws:
                 p4b.set_bind_group(1, self.bg_obj, [s * OBJ_STRIDE])
                 p4b.set_vertex_buffer(0, vb)
                 p4b.set_index_buffer(ib, "uint32")
-                p4b.draw_indexed(cnt)
+                p4b.draw_indexed(cnt, first_index=start)
             p4b.end()
 
         # Pass 5: HDR Bright-Pass Solar Bloom + ACES Filmic Tone Mapping + HUD Overlay

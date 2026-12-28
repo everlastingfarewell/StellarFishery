@@ -241,12 +241,19 @@ fn physical_sky_color(rd: vec3<f32>) -> vec3<f32> {
 struct WaterVertex {
     @builtin(position) clip: vec4<f32>,
     @location(0) world: vec3<f32>,
-    @location(1) normal: vec3<f32>,
+    @location(1) local_slope: vec2<f32>,
     @location(2) foam_cov: f32,
     @location(3) rough: f32,
     @location(4) bed_y: f32,
     @location(5) view_z: f32,
+    @location(6) wave_xz: vec2<f32>,
 };
+
+fn wave_band_weight(band: u32, radius: f32) -> f32 {
+    let cutoffs = array<f32, 3>(440.0, 72.0, 9.0);
+    let cut = cutoffs[band];
+    return 1.0 - smoothstep(cut, cut * 2.0, radius);
+}
 
 @vertex
 fn water_vs(@builtin(vertex_index) id: u32) -> WaterVertex {
@@ -275,20 +282,19 @@ fn water_vs(@builtin(vertex_index) id: u32) -> WaterVertex {
     let h_mz = wave_state[ring_addr(c - vec2<i32>(0, 1))].x;
 
     var pos = vec3<f32>(xz.x, h_c * local_w, xz.y);
-    var slope = local_w * vec2<f32>(h_px - h_mx, h_pz - h_mz) / (2.0 * dx);
+    var local_slope = local_w * vec2<f32>(h_px - h_mx, h_pz - h_mz) / (2.0 * dx);
+    var spectral_slope = vec2<f32>(0.0);
     var rough = 0.032;
 
     // 3-Cascade 64x64 GPU JONSWAP FFT with distance roll-off -> roughness anti-aliasing
-    let cutoffs = array<f32, 3>(440.0, 72.0, 9.0);
     for (var b: u32 = 0u; b < 3u; b = b + 1u) {
-        let cut = cutoffs[b];
-        let w = 1.0 - smoothstep(cut, cut * 2.0, radius);
+        let w = wave_band_weight(b, radius);
         let band = sample_ocean_band(xz, b);
         let damp_y = mix(0.28, 1.0, shoal_amp);
         pos.x += w * band.disp.x * shoal_horiz;
         pos.z += w * band.disp.z * shoal_horiz;
         pos.y += w * band.disp.y * damp_y;
-        slope += w * band.slopes.xy * damp_y;
+        spectral_slope += w * band.slopes.xy * damp_y;
         rough += 0.042 * (1.0 - w) * frame.bath_meta.w;
     }
 
@@ -300,7 +306,7 @@ fn water_vs(@builtin(vertex_index) id: u32) -> WaterVertex {
     let bore_band = smoothstep(-0.08, 0.04, pre_depth) * (1.0 - smoothstep(0.05, 0.26, max(pre_depth, 0.0)));
     let bore_lip = sw.y * 0.048 * bore_band;
     pos.y += (sw.x + bore_lip) * swash_zone;
-    slope.x -= sw.y * 0.34 * bore_band * swash_zone;
+    local_slope.x -= sw.y * 0.34 * bore_band * swash_zone;
 
     // GPU-advected foam from local interaction patch + surging bore & offshore whitecaps
     let local_foam = foam_state[ring_addr(c)].x * local_w;
@@ -311,52 +317,52 @@ fn water_vs(@builtin(vertex_index) id: u32) -> WaterVertex {
     let far_shore = (1.0 - smoothstep(0.14, 0.50, max(far_depth, 0.0)))
                   * smoothstep(0.06, 0.18, far_depth)
                   * (0.28 + 0.42 * sw.y);
-    let far_crest = smoothstep(0.36, 0.75, pos.y + length(slope) * 0.35) * frame.bath_meta.w * (1.0 - local_w) * 0.55;
+    let far_crest = smoothstep(0.36, 0.75, pos.y + length(local_slope + spectral_slope) * 0.35)
+                  * frame.bath_meta.w * (1.0 - local_w) * 0.55;
     let foam_cov = clamp(max(local_foam, (far_bore + far_shore) * (1.0 - local_w * 0.45)) + far_crest, 0.0, 0.98);
 
     let clip = frame.view_proj * vec4<f32>(pos, 1.0);
-    let nrm = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
-    return WaterVertex(clip, pos, nrm, foam_cov, rough, bed_h, clip.w);
+    return WaterVertex(clip, pos, local_slope, foam_cov, rough, bed_h, clip.w, xz);
 }
 
 // ---------------------------------------------------------------------------
 // Fragment Stage: Per-Pixel Fine FFT + 4-Octave Capillary Normals, 3D Foam, Glitter
 // ---------------------------------------------------------------------------
-fn capillary_micro_normal(xz: vec2<f32>, dist: f32, bed_h: f32) -> vec2<f32> {
+fn capillary_gradient(p: vec2<f32>) -> vec2<f32> {
+    let cell = floor(p);
+    let f = p - cell;
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let du = 30.0 * f * f * (1.0 - f) * (1.0 - f);
+    let a = hash21(cell);
+    let b = hash21(cell + vec2<f32>(1.0, 0.0));
+    let c = hash21(cell + vec2<f32>(0.0, 1.0));
+    let d = hash21(cell + vec2<f32>(1.0, 1.0));
+    return du * vec2<f32>(mix(b - a, d - c, u.y), mix(c - a, d - b, u.x));
+}
+
+fn capillary_micro_slope(xz: vec2<f32>, dist: f32, footprint: f32) -> vec2<f32> {
     let t = frame.eye_time.w;
     let fade_far = (1.0 - smoothstep(16.0, 110.0, dist)) * (0.55 + 0.55 * frame.bath_meta.w);
     let fade_ultra = (1.0 - smoothstep(4.0, 32.0, dist)) * (0.65 + 0.45 * frame.bath_meta.w);
     if (fade_far <= 0.004) {
         return vec2<f32>(0.0);
     }
-    // 1. Per-pixel high-frequency 4m FFT cascade slope refinement (eliminates triangle interpolation blur!)
-    let shoal = smoothstep(-0.10, 0.90, max(0.0, -bed_h));
-    let fft_fine = sample_ocean_band(xz, 2u).slopes.xy * 0.42 * shoal * fade_far;
-
     // 2. 4-octave anisotropic cross-drifting capillary ripples (crisp liquid micro-detail!)
-    let eps1 = 0.045;
     let p1 = xz * 2.8 + vec2<f32>(t * 0.48, t * 0.31);
-    let n1 = value_noise(p1);
-    let g1 = vec2<f32>(value_noise(p1 + vec2<f32>(eps1, 0.0)) - n1, value_noise(p1 + vec2<f32>(0.0, eps1)) - n1) / eps1;
-
     let p2 = xz * 6.4 + vec2<f32>(-t * 0.62, t * 0.42);
-    let n2 = value_noise(p2);
-    let g2 = vec2<f32>(value_noise(p2 + vec2<f32>(eps1, 0.0)) - n2, value_noise(p2 + vec2<f32>(0.0, eps1)) - n2) / eps1;
+    let g1 = capillary_gradient(p1) * (1.0 - smoothstep(0.22, 0.65, footprint * 2.8));
+    let g2 = capillary_gradient(p2) * (1.0 - smoothstep(0.22, 0.65, footprint * 6.4));
 
     var fine_g = vec2<f32>(0.0);
     if (fade_ultra > 0.01) {
-        let eps2 = 0.03;
         let p3 = xz * 14.5 + vec2<f32>(t * 0.85, -t * 0.58);
-        let n3 = value_noise(p3);
-        let g3 = vec2<f32>(value_noise(p3 + vec2<f32>(eps2, 0.0)) - n3, value_noise(p3 + vec2<f32>(0.0, eps2)) - n3) / eps2;
-
         let p4 = xz * 27.0 + vec2<f32>(-t * 1.05, -t * 0.72);
-        let n4 = value_noise(p4);
-        let g4 = vec2<f32>(value_noise(p4 + vec2<f32>(eps2, 0.0)) - n4, value_noise(p4 + vec2<f32>(0.0, eps2)) - n4) / eps2;
+        let g3 = capillary_gradient(p3) * (1.0 - smoothstep(0.22, 0.65, footprint * 14.5));
+        let g4 = capillary_gradient(p4) * (1.0 - smoothstep(0.22, 0.65, footprint * 27.0));
         fine_g = (g3 * 0.018 + g4 * 0.010) * fade_ultra;
     }
 
-    return fft_fine + (g1 * 0.056 + g2 * 0.034) * fade_far + fine_g;
+    return (g1 * 0.056 + g2 * 0.034) * fade_far + fine_g;
 }
 
 // Multi-scale domain-warped frothy bubble density (returns vec2(lacy_foam, micro_bubbles))
@@ -394,7 +400,7 @@ fn safe_normalize3(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     return fallback;
 }
 
-fn trace_ssr(start: vec3<f32>, dir: vec3<f32>, cam_dist: f32) -> TraceHit {
+fn trace_ssr(start: vec3<f32>, dir: vec3<f32>, cam_dist: f32, roughness: f32) -> TraceHit {
     if (frame.ocean_flags.x < 0.5 || cam_dist > 50.0 || dir.y > 0.62) {
         return TraceHit(vec3<f32>(0.0), 0.0, 0.0);
     }
@@ -417,12 +423,74 @@ fn trace_ssr(start: vec3<f32>, dir: vec3<f32>, cam_dist: f32) -> TraceHit {
         if (scene_z < 550.0 && scene_z <= q.w) {
             let thickness = 0.22 + 1.55 * (t - prev_t);
             if (q.w - scene_z < thickness) {
-                let edge = min(uv, vec2<f32>(1.0) - uv);
-                let conf = smoothstep(0.0, 0.09, min(edge.x, edge.y)) * (1.0 - smoothstep(26.0, 38.0, t));
-                let col = textureSampleLevel(opaque_color, lin_samp, uv, 0.0).rgb;
-                return TraceHit(col, t, conf);
+                var lo = prev_t;
+                var hi = t;
+                var hit_uv = uv;
+                var hit_error = q.w - scene_z;
+                for (var j = 0; j < 5; j = j + 1) {
+                    let mid = (lo + hi) * 0.5;
+                    let m = frame.view_proj * vec4<f32>(start + dir * mid, 1.0);
+                    let mu = m.xy / max(m.w, 0.14) * vec2<f32>(0.5, -0.5) + 0.5;
+                    let safe_uv = clamp(mu, vec2<f32>(0.002), vec2<f32>(0.998));
+                    let mz = textureLoad(opaque_gbuf, vec2<i32>(safe_uv * dims), 0).w;
+                    if (m.w >= 0.14 && all(safe_uv == mu) && mz < 550.0 && m.w >= mz) {
+                        hi = mid;
+                        hit_uv = mu;
+                        hit_error = m.w - mz;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                let edge = min(hit_uv, vec2<f32>(1.0) - hit_uv);
+                let conf = smoothstep(0.0, 0.09, min(edge.x, edge.y))
+                         * (1.0 - smoothstep(23.0, 31.0, hi))
+                         * (1.0 - smoothstep(0.12, 0.65, hit_error));
+                let radius = (0.8 + roughness * 10.0) / dims;
+                let d1 = vec2<f32>(radius.x, radius.y);
+                let d2 = vec2<f32>(radius.x, -radius.y);
+                let center = textureSampleLevel(opaque_color, lin_samp, hit_uv, 0.0).rgb;
+                let corners = textureSampleLevel(opaque_color, lin_samp, hit_uv + d1, 0.0).rgb
+                            + textureSampleLevel(opaque_color, lin_samp, hit_uv - d1, 0.0).rgb
+                            + textureSampleLevel(opaque_color, lin_samp, hit_uv + d2, 0.0).rgb
+                            + textureSampleLevel(opaque_color, lin_samp, hit_uv - d2, 0.0).rgb;
+                return TraceHit(center * 0.44 + corners * 0.14, hi, conf);
             }
             break;
+        }
+        prev_t = t;
+    }
+    return TraceHit(vec3<f32>(0.0), 0.0, 0.0);
+}
+
+fn trace_air_refraction(start: vec3<f32>, dir: vec3<f32>) -> TraceHit {
+    let dims = vec2<f32>(textureDimensions(opaque_gbuf));
+    let eye = frame.eye_time.xyz;
+    let surface_z = dot(start - eye, frame.cam_fwd.xyz);
+    var prev_t = 0.0;
+    for (var i = 1; i <= 24; i = i + 1) {
+        let fi = f32(i);
+        let t = fi * (0.10 + 0.065 * fi);
+        let p = start + dir * t;
+        let q = frame.view_proj * vec4<f32>(p, 1.0);
+        if (q.w < 0.14) {
+            break;
+        }
+        let uv = q.xy / q.w * vec2<f32>(0.5, -0.5) + 0.5;
+        if (any(uv <= vec2<f32>(0.002)) || any(uv >= vec2<f32>(0.998))) {
+            break;
+        }
+        let scene_z = textureLoad(opaque_gbuf, vec2<i32>(uv * dims), 0).w;
+        // The G-buffer stores camera-forward distance. Reconstruct the sampled
+        // height along this screen ray and reject submerged or foreground hits.
+        let scene_y = eye.y + (p.y - eye.y) * scene_z / q.w;
+        let depth_delta = q.w - scene_z;
+        let thickness = 0.08 + (t - prev_t) * abs(dot(dir, frame.cam_fwd.xyz));
+        if (scene_z > surface_z + 0.015 && scene_z < 550.0 &&
+            scene_y >= max(0.0, start.y - 0.08) && depth_delta >= 0.0 && depth_delta <= thickness) {
+            let edge = min(uv, vec2<f32>(1.0) - uv);
+            let confidence = smoothstep(0.0, 0.035, min(edge.x, edge.y));
+            let color = textureSampleLevel(opaque_color, lin_samp, uv, 0.0).rgb;
+            return TraceHit(color, t, confidence);
         }
         prev_t = t;
     }
@@ -465,9 +533,23 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
     let sunset = clamp(1.0 - clamp(sun.y, 0.0, 1.0) * 1.55, 0.0, 1.0);
     let sun_col = mix(vec3<f32>(1.05, 0.99, 0.90), vec3<f32>(1.25, 0.62, 0.28), sunset) * sun_int * 1.65;
 
-    // Combine vertex spectral normal + per-pixel 4m FFT + 4-octave capillary micro-detail normal
-    let micro = capillary_micro_normal(v.world.xz, dist, v.bed_y);
-    var n = normalize(v.normal + vec3<f32>(-micro.x, 0.0, -micro.y));
+    let footprint = max(length(dpdx(v.world.xz)), length(dpdy(v.world.xz)));
+    // Evaluate the FFT slopes at the fragment's undisplaced wave coordinates.
+    // Highlights follow the same field across triangles and clipmap levels.
+    let offset = abs(v.wave_xz - frame.clip_center.xy);
+    let radius = max(offset.x, offset.y);
+    let still_depth = max(0.0, -sample_bath(v.wave_xz));
+    let damping = mix(0.28, 1.0, smoothstep(-0.18, 1.45, still_depth));
+    let wavelengths = array<f32, 3>(4.0, 0.5, 0.0625);
+    var slope = v.local_slope + capillary_micro_slope(v.world.xz, dist, footprint);
+    for (var band = 0u; band < 3u; band += 1u) {
+        let scale = wavelengths[band];
+        let weight = wave_band_weight(band, radius) * (1.0 - smoothstep(scale, 4.0 * scale, footprint));
+        if (weight > 0.0) {
+            slope += sample_ocean_band(v.wave_xz, band).slopes.xy * damping * weight;
+        }
+    }
+    var n = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
 
     // Double-sided check: underwater Snell's Window + Total Internal Reflection!
     let is_underwater = frame.cam_fwd.w > 0.5 && view.y < 0.0;
@@ -481,8 +563,11 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
         if (tir) {
             return vec4<f32>(uw_refl + vec3<f32>(0.03, 0.18, 0.20) * (1.0 - cos_i), 1.0);
         }
-        let sky_through = physical_sky_color(normalize(refr_air)) * vec3<f32>(0.78, 0.96, 1.02);
-        let col_uw = mix(sky_through, uw_refl, clamp(f_uw, 0.0, 1.0));
+        let dir_air = normalize(refr_air);
+        let sky_through = physical_sky_color(dir_air);
+        let hit = trace_air_refraction(v.world, dir_air);
+        let through = mix(sky_through, hit.color, hit.confidence) * vec3<f32>(0.78, 0.96, 1.02);
+        let col_uw = mix(through, uw_refl, clamp(f_uw, 0.0, 1.0));
         return vec4<f32>(col_uw, 1.0);
     }
 
@@ -522,10 +607,10 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
                       * (0.45 + 0.55 * clamp(sun.y, 0.15, 1.0)) * (0.55 + 0.45 * shadow);
     let refracted_water = bg_color * transmission + water_scatter * (vec3<f32>(1.0) - transmission);
 
-    // 3. 64-Step Screen-Space Reflection (SSR) + Physical Sky Reflection + Crisp GGX Solar Glitter
+    // 3. Refined Screen-Space Reflection (SSR) + Physical Sky Reflection + GGX Solar Glitter
     let refl_dir = reflect(-view, n);
     let sky_refl = physical_sky_color(vec3<f32>(refl_dir.x, max(refl_dir.y, 0.015), refl_dir.z));
-    let ssr = trace_ssr(v.world, refl_dir, dist);
+    let ssr = trace_ssr(v.world, refl_dir, dist, v.rough);
     var reflection = mix(sky_refl, ssr.color, ssr.confidence * (1.0 - v.rough * 1.8));
 
     // GGX Solar Specular Glitter (sharp dancing sparkle on crisp wavelets)
@@ -540,12 +625,13 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
 
     // Crisp micro-facet water-particle glitter (sparkling sunlit spray/wavelet micro-stars!)
     var water_sparkle = vec3<f32>(0.0);
-    let sp_fade = 1.0 - smoothstep(4.0, 58.0, dist);
+    let sp_fade = (1.0 - smoothstep(4.0, 58.0, dist))
+                * (1.0 - smoothstep(0.18, 0.62, footprint * 26.0));
     if (sp_fade > 0.01) {
-        let cell_w = floor(v.world.xz * 26.0 + vec2<f32>(frame.eye_time.w * 1.4, -frame.eye_time.w * 0.9));
-        let h_a = hash21(cell_w);
-        let h_b = hash21(cell_w + vec2<f32>(37.1, 91.7));
-        let micro_wn = normalize(n + vec3<f32>((h_a - 0.5) * 0.42, 0.0, (h_b - 0.5) * 0.42));
+        let sparkle_uv = v.world.xz * 26.0 + vec2<f32>(frame.eye_time.w * 1.4, -frame.eye_time.w * 0.9);
+        let sparkle_slope = capillary_gradient(sparkle_uv) * 0.11;
+        let micro_wn = normalize(n + vec3<f32>(sparkle_slope.x, 0.0, sparkle_slope.y));
+        let h_a = value_noise(sparkle_uv + vec2<f32>(37.1, 91.7));
         let star = pow(max(dot(micro_wn, h_vec), 0.0), 220.0) * smoothstep(0.62, 0.98, h_a);
         water_sparkle = sun_col * star * shadow * sp_fade * 2.2;
     }

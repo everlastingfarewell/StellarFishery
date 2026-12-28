@@ -5,8 +5,10 @@ import unittest
 import numpy as np
 
 from stellar.app import App
+from stellar.camera_collision import MeshVolume, constrain_eye, occluding_scenery, visible_index_ranges
 from stellar.assets_hq import (
     _icosahedron_mesh,
+    compute_creased_normals,
     hq_board_parts,
     hq_broadleaf_meshes,
     hq_bush_mesh,
@@ -39,6 +41,18 @@ from stellar.subdiv import loop_subdivide
 
 
 class TestLoopSubdivision(unittest.TestCase):
+    def test_crease_normals_share_connected_smooth_fan(self):
+        c, s = math.cos(math.radians(25)), math.sin(math.radians(25))
+        positions = np.array(((0, 0, 0), (1, 0, 0), (0, 1, 0),
+                              (-c, 0, s), (s * s, -c, s * c)), dtype=np.float32)
+        faces = np.array(((0, 1, 2), (0, 2, 3), (0, 3, 4)))
+        uvs = np.zeros((len(positions), 2), dtype=np.float32)
+        smooth = compute_creased_normals(positions, faces, uvs, crease_deg=30)
+        np.testing.assert_array_equal(smooth.normals[0], smooth.normals[3])
+        np.testing.assert_array_equal(smooth.normals[3], smooth.normals[6])
+        sharp = compute_creased_normals(positions, faces, uvs, crease_deg=15)
+        self.assertLess(float(sharp.normals[0] @ sharp.normals[3]), 0.95)
+
     def test_icosahedron_euler_and_face_growth(self):
         ico = _icosahedron_mesh(1.0)
         self.assertEqual(len(ico.positions), 12)
@@ -144,6 +158,100 @@ class TestHQAssets(unittest.TestCase):
 
 
 class TestDesktopMathAndRenderer(unittest.TestCase):
+    def test_third_person_occlusion_leaves_other_batch_pieces_visible(self):
+        bounds = [((-0.5, -0.5, -0.5), (0.5, 0.5, 0.5)),
+                  ((1.5, -0.5, -0.5), (2.5, 0.5, 0.5))]
+        groups = np.array(((0, 6, 0), (6, 12, 1)))
+        inverse = np.eye(4)
+        inverse[0, 3] = -2
+        volume = MeshVolume(cube(1.0))
+        volumes = [((volume, None),), ((volume, inverse),)]
+        mask = occluding_scenery((2, 0, 0), bounds, volumes)
+        np.testing.assert_array_equal(mask, (False, True))
+        self.assertEqual(visible_index_ranges(12, groups, mask), [(0, 6)])
+        clear = occluding_scenery((1.49, 0, 0), bounds, volumes)
+        self.assertEqual(visible_index_ranges(12, groups, clear), [(0, 12)])
+
+    def test_camera_inside_closed_mesh_only(self):
+        ball = MeshVolume(sphere())
+        self.assertTrue(ball.contains(np.array((0.0, 0.0, 0.0))))
+        self.assertFalse(ball.contains(np.array((0.45, 0.45, 0.45))))
+        box = cube(1.0)
+        self.assertFalse(MeshVolume(box, box.faces[2:]).contains(np.zeros(3)))
+        self.assertFalse(MeshVolume(box).contains(np.array((0.5, 0, 0))))
+
+    def test_third_person_hides_and_restores_wall_without_moving_eye(self):
+        app = App(width=320, height=180)
+        ren = DesktopHighPrecisionRenderer(320, 180)
+        cam, state = app.ocean.camera, app.cam_state
+        cam.x, cam.height, cam.z, cam.yaw = 8.0, 1.6, -12.0, 0.0
+        state.initialized = True
+        state.eye_x, state.eye_y, state.eye_z = 8.0, 1.6, -15.0
+
+        def frame():
+            return np.asarray(ren.render_to_pil(cam, app.scene, cam_state=state,
+                                               third_person=True, dt=0.0), dtype=np.int16)
+
+        clear = frame()
+        wall = app.scene.add("cube", position=(8.0, 1.6, -13.6))
+        wall.transform.scale = (0.8, 1.4, 0.04)
+        wall.material.color = (0.9, 0.12, 0.06)
+        visible = frame()
+        wall.transform.position = (8.0, 1.6, -15.0)
+        hidden = frame()
+        wall.transform.position = (8.0, 1.6, -13.6)
+        restored = frame()
+        region = np.s_[57:115, 125:195]
+        self.assertGreater(float(np.abs(visible[region] - clear[region]).mean()), 10.0)
+        self.assertLess(float(np.abs(hidden[region] - clear[region]).mean()), 1.0)
+        self.assertGreater(float(np.abs(restored[region] - clear[region]).mean()), 10.0)
+
+        cam.x = 8.0
+        ren.render_to_pil(cam, app.scene, cam_state=state, dt=0.0)
+        self.assertGreater(float(ren._previous_eye[2]), -13.36)
+        self.assertIn(wall, app.scene.objects)
+
+    def test_camera_sweep_stops_at_thin_wall_and_terrain(self):
+        wall = [((0, 0, -1), (0.04, 3, 1))]
+        bottom = lambda x, z: np.zeros_like(x)
+        eye = constrain_eye((-2, 1.6, 0), (2, 1.6, 0), wall, bottom, 0.25)
+        self.assertAlmostEqual(float(eye[0]), -0.253)
+        eye = constrain_eye((2, 1.6, 2), (2, 1.6, 0), wall, bottom, 0.25,
+                            previous=(-2, 1.6, 0))
+        self.assertLess(float(eye[0]), -0.25)
+        eye = constrain_eye((0.02, 1.6, 0), (0.02, 1.6, 0), wall, bottom, 0.25)
+        self.assertGreater(abs(float(eye[0]) - 0.02), 0.27)
+
+        slope = lambda x, z: np.maximum(x, 0.0) * 0.2
+        eye = constrain_eye((-1, 0.8, 0), (4, 0.8, 0), [], slope, 0.25)
+        self.assertLess(float(eye[0]), 2.26)
+        self.assertGreaterEqual(eye[1] - slope(eye[0], eye[2]), 0.35)
+
+    def test_camera_glides_along_wall_and_resumes_smoothly_at_corner(self):
+        wall = [((0, 0, -1), (0.04, 3, 1))]
+        bottom = lambda x, z: np.zeros_like(x)
+        previous = np.array((-0.253, 1.6, -0.65))
+        for z in np.linspace(-0.60, 1.65, 46):
+            desired = (-0.06, 1.6, z)
+            eye = constrain_eye(desired, desired, wall, bottom, 0.25, previous, max_step=0.10)
+            self.assertLessEqual(float(np.linalg.norm(eye - previous)), 0.10001)
+            self.assertGreater(float(eye[2]), float(previous[2]))
+            if eye[2] <= 1.25:
+                self.assertLess(float(eye[0]), -0.25)
+            previous = eye
+        for _ in range(4):
+            previous = constrain_eye((-0.06, 1.6, 1.65), (-0.06, 1.6, 1.65),
+                                     wall, bottom, 0.25, previous, max_step=0.10)
+        np.testing.assert_allclose(previous, (-0.06, 1.6, 1.65), atol=0.002)
+
+    def test_camera_slides_along_sloping_terrain(self):
+        slope = lambda x, z: 0.25 * np.maximum(0.0, np.minimum(x, 1.0 - x))
+        previous = np.array((0.0, 0.351, 0.0))
+        eye = constrain_eye((0.7, 0.43, 0.0), (0.7, 0.43, 0.0), [], slope, 0.25,
+                            previous, max_step=0.15)
+        self.assertGreater(float(eye[0]), 0.1)
+        self.assertGreaterEqual(eye[1] - slope(eye[0], eye[2]), 0.35)
+
     def test_jonswap_64_and_adaptive_coast(self):
         s = jonswap_seeds_64(speed=4.2)
         self.assertEqual(s.shape, (3, FFT_SIZE, FFT_SIZE))
@@ -164,6 +272,21 @@ class TestDesktopMathAndRenderer(unittest.TestCase):
         self.assertGreater(float(sh.max() - sh.min()), 4.0)
         self.assertGreater(float(coastal_height(-16.0, -12.0)), 0.55)
         self.assertLess(float(coastal_height(-16.0, -12.0)), 1.65)
+
+    def test_coastal_profiles_drain_toward_open_water(self):
+        zs = np.linspace(-160.0, 160.0, 321, dtype=np.float32)
+        shore = tropical_shore_x(zs)
+        # Start offshore and walk inland at fixed alongshore coordinates.
+        offsets = np.linspace(35.0, -40.0, 3001, dtype=np.float32)
+        heights = coastal_height(shore[:, None] + offsets, zs[:, None])
+        np.testing.assert_array_equal(coastal_height(shore, zs), 0.0)
+        self.assertTrue(np.all(np.diff(heights, axis=1) >= 0.0))
+
+        # At a range of water levels, flooded samples are connected to the sea.
+        for level in np.linspace(-1.0, 1.0, 21):
+            flooded = heights < level
+            self.assertTrue(np.all(flooded[:, 0] & ~flooded[:, -1]))
+            self.assertFalse(np.any(~flooded[:, :-1] & flooded[:, 1:]))
 
     def test_reversed_z_projection(self):
         cam = Camera(x=0.0, z=0.0, yaw=0.0, pitch=0.0, height=2.0)
@@ -220,6 +343,30 @@ class TestDesktopMathAndRenderer(unittest.TestCase):
         img_sunset = ren.render_to_pil(cam, app.scene, game=app.game, dt=0.03)
         self.assertGreater(float(np.asarray(img_sunset).std()), 12.0)
 
+    def test_underwater_window_refracts_scene_color(self):
+        width, height = 320, 180
+        app = App(width=width, height=height)
+        renderer = DesktopHighPrecisionRenderer(width, height)
+        cam = app.ocean.camera
+        cam.x, cam.z, cam.height, cam.yaw, cam.pitch = 8.0, -12.0, -0.6, 0.0, 0.68
+        before = np.asarray(renderer.render_to_pil(cam, app.scene, dt=0.0), dtype=np.int16)
+
+        marker = app.scene.add("cube", position=(8.0, 0.8, -9.0), scale=0.85)
+        marker.material.color = (1.0, 0.01, 0.75)
+        after = np.asarray(renderer.render_to_pil(cam, app.scene, dt=0.0), dtype=np.int16)
+
+        # Restrict the check to pixels above the cube's direct projection.
+        vp, *_ = reversed_z_view_proj(cam, width, height)
+        positions, _ = marker.world_positions()
+        clip = np.column_stack((positions, np.ones(len(positions)))) @ vp.T
+        top = int(np.min((0.5 - 0.5 * clip[:, 1] / clip[:, 3]) * height))
+
+        def marker_pixels(image):
+            red, green, blue = image[:top - 4, 100:220].transpose(2, 0, 1)
+            return np.count_nonzero((red > green + 25) & (blue > green + 15))
+
+        self.assertGreater(marker_pixels(after) - marker_pixels(before), 25)
+
     def test_desktop_controller_menus_qte_and_hotkeys(self):
         from pathlib import Path
         import tempfile
@@ -247,7 +394,7 @@ class TestDesktopMathAndRenderer(unittest.TestCase):
             self.assertFalse(app.choice.active)
 
             # Cast rod -> enter QTE -> pull -> render QTE HUD without error -> cancel
-            ctrl.on_key("1", True); ctrl.on_key("1", False)
+            ctrl.on_key("1", True, ctrl_held=True); ctrl.on_key("1", False)
             ctrl.on_mouse_button(1, True, 160, 90); ctrl.on_mouse_button(1, False, 160, 90)
             self.assertEqual(app.game.fishing.state, "casting")
             app.game.fishing.wait_duration = 0.04
@@ -377,13 +524,13 @@ class TestDesktopMathAndRenderer(unittest.TestCase):
             ctrl.clear_inputs()
             self.assertEqual(len(ctrl.keys), 0)
 
-            # Weapons, 3rd person toggle, showcase hotkeys F1..F10
-            ctrl.on_key("2", True); ctrl.on_key("2", False)
+            # Weapons, 3rd person toggle, numeric showcase hotkeys and legacy F10
+            ctrl.on_key("2", True, ctrl_held=True); ctrl.on_key("2", False)
             ctrl.on_mouse_button(1, True, 160, 90); ctrl.on_mouse_button(1, False, 160, 90)
             self.assertGreaterEqual(len(app.game.projectiles), 1)
             ctrl.on_key("v", True); ctrl.on_key("v", False)
             self.assertTrue(app.ocean.third_person)
-            for fk in ("f1", "f2", "f3", "f4", "f5", "f6", "f7", "f9", "f10", "f10"):
+            for fk in ("1", "2", "3", "4", "5", "6", "7", "8", "9", "f10", "f10"):
                 ctrl.on_key(fk, True); ctrl.on_key(fk, False)
                 ctrl.step_frame()
             rgba = ren.render_rgba_array(app.ocean.camera, app.scene, game=app.game, dt=1 / 60)

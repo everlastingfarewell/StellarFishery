@@ -158,6 +158,7 @@ class _DesktopController:
             self.in_water = True
             self.grounded = False
             self.notify("传送: 远海珊瑚礁与热带鱼群")
+        self.app.cam_state.initialized = False
         self.prev_cam_xz = (cam.x, cam.z)
         self._prev_cam_y = cam.height
         self._last_cam_h = cam.height
@@ -241,35 +242,36 @@ class _DesktopController:
             return
 
         # Showcase hotkeys work anytime (one-shot)
+        showcase_key = f"f{k}" if not is_ctrl and k in "123456789" and len(k) == 1 else k
         if not is_repeat:
-            if k == "f1":
+            if showcase_key == "f1":
                 self.cycle_time(); return
-            if k == "f2":
+            if showcase_key == "f2":
                 name = self.ren.cycle_sea_preset()
                 self.notify(f"海况频谱 (64x64 FFT): {name}"); return
-            if k == "f3":
+            if showcase_key == "f3":
                 lvl = self.ren.cycle_subdiv()
                 self.notify(f"Loop 细分曲面等级: L{lvl}"); return
-            if k == "f4":
+            if showcase_key == "f4":
                 self.ren.ssao_enabled = not self.ren.ssao_enabled
                 self.notify("SSAO 环境光遮蔽: 开" if self.ren.ssao_enabled else "SSAO 环境光遮蔽: 关"); return
-            if k == "f5":
+            if showcase_key == "f5":
                 self.ren.csm_enabled = not self.ren.csm_enabled
                 self.notify("双级联 CSM 软阴影: 开" if self.ren.csm_enabled else "CSM 实时阴影: 关"); return
-            if k == "f6":
+            if showcase_key == "f6":
                 self.cycle_water_debug(); return
-            if k == "f7":
+            if showcase_key == "f7":
                 self.teleport_next(); return
-            if k == "f8":
+            if showcase_key == "f8":
                 self.save_screenshot(clean=True); return
-            if k == "f9":
+            if showcase_key == "f9":
                 if self.ren.supports_wireframe:
                     self.ren.wireframe = not self.ren.wireframe
                     self.notify("线框调试视图: 开" if self.ren.wireframe else "线框调试视图: 关")
                 else:
                     self.notify("当前驱动不支持线框填充")
                 return
-            if k == "f10":
+            if showcase_key == "f10":
                 self.hide_hud = not self.hide_hud
                 return
 
@@ -311,13 +313,13 @@ class _DesktopController:
             self.toggle_third_person()
         elif k == "f":
             self.app.interact_or_switch()
-        elif k == "1":
+        elif is_ctrl and k == "1":
             self.select_weapon("rod")
-        elif k == "2":
+        elif is_ctrl and k == "2":
             self.select_weapon("harpoon")
-        elif k == "3":
+        elif is_ctrl and k == "3":
             self.select_weapon("scatter")
-        elif k == "4":
+        elif is_ctrl and k == "4":
             self.select_weapon("shock")
         elif k == "k":
             self.drop_splash_ahead()

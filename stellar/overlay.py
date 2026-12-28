@@ -6,13 +6,16 @@ cost low on the handheld CPU.
 """
 import os
 import subprocess
+from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
 from .menu import ROWS
 
 FONT_CANDIDATES = (
-    os.environ.get("STELLAR_FONT", ""),
+    Path(__file__).with_name("NotoSansCJKsc-Regular.otf"),
+    Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / "msyh.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
     "/usr/trimui/res/full.ttf",
     "/usr/trimui/res/regular.ttf",
     "/usr/trimui/osd/regular.ttf",
@@ -36,8 +39,8 @@ def _find_font_path():
     global _resolved_font_path
     if _resolved_font_path is not None:
         return _resolved_font_path
-    for path in FONT_CANDIDATES:
-        if path and os.path.isfile(path):
+    for path in (os.environ.get("STELLAR_FONT"), *FONT_CANDIDATES):
+        if path and _supports_ui_text(path):
             _resolved_font_path = path
             return path
     try:
@@ -45,13 +48,22 @@ def _find_font_path():
             ["fc-match", "-f", "%{file}", ":lang=zh"],
             stderr=subprocess.DEVNULL, timeout=1.5, text=True,
         ).strip()
-        if out and os.path.isfile(out):
+        if out and _supports_ui_text(out):
             _resolved_font_path = out
             return out
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         pass
     _resolved_font_path = ""
     return ""
+
+
+def _supports_ui_text(path):
+    try:
+        face = ImageFont.truetype(path, 20)
+    except OSError:
+        return False
+    missing = bytes(face.getmask("\U0010ffff"))
+    return all(bytes(face.getmask(char)) != missing for char in "Aa09中文钓鱼调整")
 
 
 def font(size):
@@ -423,21 +435,21 @@ def draw_help_modal(width, height, status_text=""):
         ("Space", "陆地跳跃 / 水中踩水上浮"),
         ("右键拖 / 滚轮", "旋转视角 / 人物视距缩放 (一↔三人称平滑切换)"),
         ("V / Tab", "切换第一 / 第三人称（含 3D 游泳朝向）"),
-        ("1–4 / 左键", "切换海钓竿·鱼枪 / 抛竿·拉杆·射击"),
+        ("Ctrl+1–4 / 左键", "切换海钓竿·鱼枪 / 抛竿·拉杆·射击"),
         ("左键·S / W", "钓鱼 QTE 拉杆收线 / 放线卸力"),
         ("F", "营地互动（开门 / 烹饪 / 补弹 / 交任务）"),
         ("M / Enter", "打开 8 页课程基础功能菜单（建模等）"),
     ]
     right_items = [
-        ("F1", "切换时段光照（晴空 / 上午 / 日落 / 逆光）"),
-        ("F2", "切换 64×64 FFT 海况频谱（平镜 → 风浪）"),
-        ("F3", "切换自研 Loop 细分曲面等级（L0 / L1 / L2）"),
-        ("F4", "开关半分辨率 SSAO 环境光遮蔽"),
-        ("F5", "开关双级联 CSM 实时软阴影"),
-        ("F6", "水面光学对比（全效 / 关SSR / 关焦散 / 关泡沫）"),
-        ("F7", "一键传送（海岸栈桥 / 渔场营地 / 水下珊瑚礁）"),
-        ("F8", "保存无菜单高清截图（shots/desktop-NNN.png）"),
-        ("F9 / F10", "通用线框视图（Clipmap·细分）/ 隐藏 HUD"),
+        ("1", "切换时段光照（晴空 / 上午 / 日落 / 逆光）"),
+        ("2", "切换 64×64 FFT 海况频谱（平镜 → 风浪）"),
+        ("3", "切换自研 Loop 细分曲面等级（L0 / L1 / L2）"),
+        ("4", "开关半分辨率 SSAO 环境光遮蔽"),
+        ("5", "开关双级联 CSM 实时软阴影"),
+        ("6", "水面光学对比（全效 / 关SSR / 关焦散 / 关泡沫）"),
+        ("7", "一键传送（海岸栈桥 / 渔场营地 / 水下珊瑚礁）"),
+        ("8", "保存无菜单高清截图（shots/desktop-NNN.png）"),
+        ("9 / F10", "通用线框视图（Clipmap·细分）/ 隐藏 HUD"),
         ("K / 中键", "前方水面投放 2D Wave PDE 冲击波纹"),
     ]
 
@@ -459,7 +471,7 @@ def draw_help_modal(width, height, status_text=""):
             painter.text((col_x + key_col_w, ry + 5), desc, font=desc_f, fill=(224, 238, 242, 245))
 
     draw_col(x0 + 26, min(134, int(panel_w * 0.13)), "漫游、游泳与捕鱼交互", left_items)
-    draw_col(mid_x + 22, min(98, int(panel_w * 0.095)), "图形学答辩演示热键", right_items)
+    draw_col(mid_x + 22, min(98, int(panel_w * 0.095)), "图形学演示热键（数字键）", right_items)
 
     # Footer live status bar inside modal
     painter.line((x0 + 24, y1 - 46, x1 - 24, y1 - 46), fill=(110, 195, 210, 75), width=1)

@@ -30,7 +30,7 @@ if $rebuild || ! adb shell "cd $remote && PYTHONPATH=$remote/vendor ./python/bin
         adb shell "cd $remote && tar xzf $part.tar.gz && rm $part.tar.gz"
     done
 fi
-for file in stellar/*.py stellar/*.png; do
+for file in stellar/*.py stellar/*.png stellar/NotoSansCJKsc-Regular.otf stellar/OFL-NotoSansCJK.txt; do
     adb push "$file" "$remote/$file"
 done
 adb push tools/brick-app/demo.py "$remote/demo.py"
