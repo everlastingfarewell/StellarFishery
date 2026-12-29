@@ -63,40 +63,16 @@ def _icosahedron_mesh(radius: float = 1.0) -> Mesh:
     return Mesh(pos, nrm, uvs, faces)
 
 
-def _fast_midpoint_subdivide_sphere(mesh: Mesh) -> Mesh:
-    """Vectorized 1-to-4 spherical triangle split (projects midpoints to unit sphere in <2ms)."""
-    pos = np.asarray(mesh.positions, dtype=np.float32)
-    tri = np.asarray(mesh.faces, dtype=np.int32)
-    nf = len(tri)
-    e01 = np.sort(tri[:, [0, 1]], axis=1)
-    e12 = np.sort(tri[:, [1, 2]], axis=1)
-    e20 = np.sort(tri[:, [2, 0]], axis=1)
-    edges = np.vstack((e01, e12, e20))
-    # Pack sorted vertex pairs into int64 keys for fast unique edge deduplication
-    keys = edges[:, 0].astype(np.int64) * 1_000_000 + edges[:, 1].astype(np.int64)
-    uniq_keys, inv = np.unique(keys, return_inverse=True)
-    u0 = (uniq_keys // 1_000_000).astype(np.int32)
-    u1 = (uniq_keys % 1_000_000).astype(np.int32)
-    mids = 0.5 * (pos[u0] + pos[u1])
-    mids /= np.maximum(np.linalg.norm(mids, axis=1, keepdims=True), 1e-8)
-
-    nv = len(pos)
-    new_pos = np.vstack((pos, mids)).astype(np.float32)
-    m01 = nv + inv[:nf]
-    m12 = nv + inv[nf:2 * nf]
-    m20 = nv + inv[2 * nf:]
-    a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
-    new_faces = np.vstack((
-        np.stack((a, m01, m20), axis=1),
-        np.stack((b, m12, m01), axis=1),
-        np.stack((c, m20, m12), axis=1),
-        np.stack((m01, m12, m20), axis=1),
-    )).astype(np.int32)
-    uvs = np.stack((
-        np.arctan2(new_pos[:, 0], new_pos[:, 2]) / math.tau + 0.5,
-        np.arcsin(np.clip(new_pos[:, 1], -1.0, 1.0)) / math.pi + 0.5,
-    ), axis=-1).astype(np.float32)
-    return Mesh(new_pos, new_pos.copy(), uvs, new_faces)
+def coastal_pebble(detail):
+    """A closed, gently flattened pebble, with a stable radius at each level."""
+    def build():
+        shell = loop_subdivide(_icosahedron_mesh(1.), detail, 180.)
+        p = shell.positions / np.linalg.norm(shell.positions, axis=1, keepdims=True)
+        p[:, 0] *= 1. + .14 * p[:, 2]
+        p[:, 1] *= .48
+        p[:, 2] *= .75
+        return Mesh(p, compute_smooth_normals(p, shell.faces), shell.uvs, shell.faces)
+    return _hq_cached(("pebble", detail), build)
 
 
 def compute_creased_normals(positions: np.ndarray, faces: np.ndarray, uvs: np.ndarray,
@@ -177,7 +153,7 @@ def _sculpt_geological_rock(mesh: Mesh, sx=1.0, sy=1.0, sz=1.0, seed=17, stack=F
 
     dots = dirs @ plane_n.T
     pos_dots = np.maximum(dots, 0.36)
-    plane_r = np.where(dots > 0.32, plane_d[None, :] / pos_dots, 1.45)
+    plane_r = np.minimum(plane_d[None, :] / pos_dots, 1.65)
     # Smooth softmin (beta=8.5) keeps crisp geological bevels without sharp spiky ear protrusions!
     beta = 8.5
     inv_r = np.exp(-beta * (plane_r - plane_r.min(axis=1, keepdims=True)))
@@ -190,19 +166,19 @@ def _sculpt_geological_rock(mesh: Mesh, sx=1.0, sy=1.0, sz=1.0, seed=17, stack=F
     r2 = 1.0 - np.abs(np.sin(x * 6.8 - z * 5.9 + y * 3.6 + s2))
     r3 = 1.0 - np.abs(np.cos(z * 12.2 + x * 9.4 - y * 7.2 + s3))
     r4 = 1.0 - np.abs(np.sin(x * 19.0 + z * 16.5 + y * 14.2 + s4))
-    fissure = np.exp(-((np.sin(x * 4.6 - z * 3.8 + y * 1.4 + s1)) / 0.16) ** 2) * 0.068
+    fissure = np.exp(-((np.sin(x * 4.6 - z * 3.8 + y * 1.4 + s1)) / 0.27) ** 2) * 0.035
     ridged = (
         (r1 ** 1.25 - 0.54) * 0.19
-        + (r2 ** 1.25 - 0.50) * 0.115
-        + (r3 ** 1.20 - 0.50) * 0.058
-        + (r4 - 0.50) * 0.032
+        + (r2 ** 1.25 - 0.50) * 0.075
+        + (r3 ** 1.20 - 0.50) * 0.023
+        + (r4 - 0.50) * 0.008
         - fissure
     )
 
     # Terraced coastal volcanic strata ledges
     tilt_y = (y + 0.18 * x - 0.14 * z) * sy
     strata_raw = np.sin(tilt_y * 6.4 + s1) + 0.42 * np.sin(tilt_y * 13.8 + s2)
-    strata_step = np.tanh(strata_raw * 2.4) * 0.072
+    strata_step = np.tanh(strata_raw * 1.2) * 0.034
 
     rad = r_hull * (1.0 + ridged)
     px = x * rad * sx * (1.0 + strata_step)
@@ -228,7 +204,13 @@ def _sculpt_geological_rock(mesh: Mesh, sx=1.0, sy=1.0, sz=1.0, seed=17, stack=F
 
     py = np.maximum(py, -sy * 0.52)
     out_p = np.stack((px, py, pz), axis=-1).astype(np.float32)
-    return compute_creased_normals(out_p, mesh.faces, mesh.uvs, crease_deg=38.0)
+    # Relax the complete one-ring neighbourhood, including the terraced cap.
+    neighbours = np.zeros_like(out_p)
+    degree = np.bincount(mesh.faces.ravel())
+    for i in range(3):
+        np.add.at(neighbours, mesh.faces[:, i], out_p[mesh.faces[:, (i + 1) % 3]])
+    out_p += .42 * (neighbours / degree[:, None] - out_p)
+    return compute_creased_normals(out_p, mesh.faces, mesh.uvs, crease_deg=62.0)
 
 
 def _swept_tube(points, radii, segments: int = 8, cap_end: bool = True, uv_v_scale: float = 4.0,
@@ -476,7 +458,7 @@ def _build_3d_palm_frond(origin, yaw: float, length: float, arch_h: float, droop
             _append_3d_leaf(
                 verts, uvs, faces, p_att, l_dir, l_side, l_up,
                 length=llen, width=lwid, arch=larch, droop=ldroop, v_fold=lwid * 0.16,
-                segs=(2, 3, 5)[detail], shape="lanceolate",
+                segs=(2, 4, 7)[detail], shape="lanceolate",
             )
 
     pos = np.asarray(verts, dtype=np.float32)
@@ -535,8 +517,8 @@ def hq_palm_meshes(subdiv_level: int = 1):
     detail = max(0, min(2, subdiv_level))
 
     def build_trunk():
-        rings = (18, 36, 54)[detail]
-        segs = (8, 14, 20)[detail]
+        rings = (25, 55, 109)[detail]
+        segs = (12, 20, 32)[detail]
         # Duplicate seam column (segs + 1 cols: uv.x runs cleanly 0.0 -> 1.0 with ZERO vertical zipper seam!)
         cols = segs + 1
         angles = np.linspace(0.0, math.tau, cols, endpoint=True, dtype=np.float32)
@@ -548,15 +530,15 @@ def hq_palm_meshes(subdiv_level: int = 1):
             cx = 1.02 * (t ** 1.72) - 0.12 * math.sin(t * math.pi)
             cz = 0.26 * math.sin(t * math.pi * 0.90)
             root_flare = 0.26 * ((1.0 - min(1.0, t * 4.8)) ** 2.1)
-            cyc = ri % 3
-            scar = (0.024 if cyc == 1 else (0.008 if cyc == 2 else -0.016)) if (3 <= ri <= rings - 4) else 0.0
+            envelope = math.sin(math.pi * t) ** .6
+            scar = .013 * math.sin(math.tau * (18 * t - .08)) * envelope
             crown_bulge = 0.105 * math.exp(-((t - 0.95) / 0.055) ** 2)
             rad_base = 0.255 * (1.0 - 0.44 * t) + root_flare + scar + crown_bulge
             for si in range(cols):
                 th = float(angles[si % segs])
                 flute = 1.0 + 0.16 * ((1.0 - min(1.0, t * 3.6)) ** 2) * math.cos(th * 6.0)
-                bark_rough = 1.0 + 0.022 * math.sin(th * 9.0 + ri * 0.7) * math.cos(th * 5.0 - ri * 1.1)
-                y_wob = 0.018 * math.sin(th * 2.0 + ri * 0.5) if (3 <= ri <= rings - 4) else 0.0
+                bark_rough = 1.0 + 0.022 * math.sin(th * 9.0 + t * 37.1) * math.cos(th * 5.0 - t * 58.3)
+                y_wob = 0.018 * math.sin(th * 2.0 + t * 26.5) * envelope
                 r_cur = rad_base * flute * bark_rough
                 pts.append((cx + r_cur * float(ca[si % segs]), y + y_wob, cz + r_cur * float(sa[si % segs])))
                 uvs.append((si / segs, t * 14.0))
@@ -895,13 +877,7 @@ def hq_rock_mesh(variant: int = 0, subdiv_level: int = 1) -> Mesh:
 
     def build():
         ico = _icosahedron_mesh(1.0)
-        # L0 = 80f coarse crag (clear F3 comparison); L1 = 1280f crisp sculpted basalt; L2 = 5120f ultra-fine!
-        if sub == 0:
-            src = loop_subdivide(ico, levels=1, crease_angle_deg=180.0)
-        elif sub == 1:
-            src = loop_subdivide(ico, levels=3, crease_angle_deg=180.0)
-        else:
-            src = _fast_midpoint_subdivide_sphere(loop_subdivide(ico, levels=3, crease_angle_deg=180.0))
+        src = _hq_cached(("rock_shell", sub), lambda: loop_subdivide(ico, sub + 2, 180.0))
 
         lobe_specs = ROCK_LOBE_SPECS.get(variant, ROCK_LOBE_SPECS[0])
         lobes = []
@@ -1550,7 +1526,7 @@ def _build_pier_static_meshes(extended=False):
     def _box(pos, scale, rot=(0, 0, 0)):
         return _transform_mesh(cube(1.0), pos=pos, rot=rot, scale=scale)
 
-    from .desktop_coast import PIER_DECK, PIER_LENGTH, PIER_POSTS, PIER_START
+    from .desktop_coast import PIER_DECK, PIER_GRADE, PIER_LANDING, PIER_LENGTH, PIER_POSTS, PIER_START, pier_height
     start, length = (PIER_START, PIER_LENGTH) if extended else (-7.25, 16.9)
     center = start + length / 2
     end_post = PIER_POSTS[-1] if extended else 9.4
@@ -1562,13 +1538,7 @@ def _build_pier_static_meshes(extended=False):
         y_jit = float(rng.uniform(-0.007, 0.007))
         len_jit = float(rng.uniform(-0.04, 0.04))
         planks.append(_box((px, 0.54 + y_jit, 0.0), (0.262, 0.08, 2.24 + len_jit)))
-    # Sloped landward beach entry ramp boards connecting dry/mid sand seamlessly up to deck
-    if extended:
-        for i in range(10):
-            top = 0.52 + (PIER_DECK - 0.52) * (i + 1) / 10
-            x = start - 5.0 + (i + 0.5) * 0.5
-            planks.append(_box((x, top - (PIER_DECK - 0.58) - 0.05, 0.0), (0.50, 0.10, 2.2)))
-    else:
+    if not extended:
         planks.append(_box((-7.50, 0.44, 0.0), (0.48, 0.075, 2.16), rot=(0, 0, 18)))
         planks.append(_box((-7.92, 0.30, 0.0), (0.46, 0.075, 2.12), rot=(0, 0, 20)))
 
@@ -1577,7 +1547,31 @@ def _build_pier_static_meshes(extended=False):
     planks.append(_box((2.50, 1.24, -0.84), (1.75, 0.24, 0.05), rot=(10, 0, 0)))
 
     posts = []
-    # Heavy under-deck stringers spanning the full 16.8m pier (center x = +1.20)
+    if extended:
+        # Continue the same planking to the beach. Shear whole boards so adjacent
+        # edges meet the same plane as the continuous collision surface.
+        run = start - PIER_LANDING
+        count = round(run / .302)
+
+        def approach_board(x, height, z, dimensions):
+            board = _box((x, .58 - height, z), dimensions)
+            board.positions[:, 1] += (board.positions[:, 0] - start) * PIER_GRADE
+            board.normals[:, 0] -= PIER_GRADE * board.normals[:, 1]
+            board.normals /= np.linalg.norm(board.normals, axis=1, keepdims=True)
+            return board
+
+        for i in range(count):
+            x = PIER_LANDING + (i + .5) * run / count
+            planks.append(approach_board(x, .04, 0., (run / count - .012, .08, 2.24)))
+        for z in (-.88, 0., .88):
+            posts.append(approach_board(start - run / 2, .16, z, (run, .14, .16)))
+        for i in range(1, 5):
+            x = PIER_LANDING + i * run / 5
+            y = pier_height(x) - (PIER_DECK - .58)
+            for z in (-.88, .88):
+                posts.append(_box((x, y - .95, z), (.18, 1.55, .18)))
+
+    # Heavy under-deck stringers
     posts.append(_box((center, 0.42, -0.88), (length, 0.14, 0.16)))
     posts.append(_box((center, 0.42,  0.88), (length, 0.14, 0.16)))
     posts.append(_box((center, 0.42,  0.00), (length, 0.12, 0.14)))

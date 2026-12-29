@@ -112,12 +112,12 @@ struct SimParams {
     dx_dt_c2_mass: vec4<f32>,       // x = dx (0.125), y = dt, z = courant^2, w = mass
     bath_origin_inv: vec4<f32>,     // xy = world min (x0, z0), zw = 1/span_x, 1/span_z
     bath_dims_pad: vec4<f32>,       // x = tex_w, y = tex_h, z = time, w = swell_amp
-    water: vec4<f32>,              // x = mean water level
+    water: vec4<f32>,              // tide, wind ratio, shallow displacement bound, unused
 };
 
 struct ContactEvent {
     footprint: vec4<f32>,           // x, z, radius, recip_weight_sum
-    payload: vec4<f32>,             // impulse xyz or body base/top, w: 0 impulse, -1 footprint, -2 intertidal
+    payload: vec4<f32>,             // impulse xyz or body base/top/activity, w: 0 impulse, -1 footprint, -2 intertidal
 };
 
 // Wave state buffer: per cell vec4(h_cur, h_prev, flow_x, flow_z)
@@ -166,11 +166,18 @@ fn wave_step(@builtin(global_invocation_id) id: vec3<u32>) {
 
     for (var i: i32 = 0; i < count; i = i + 1) {
         let ev = contacts[i];
-        // Non-impulse contacts are processed by foam_step.
+        let d = (world - ev.footprint.xy) / max(ev.footprint.z, 0.05);
         if (ev.payload.w < -0.5) {
+            let r2 = dot(d, d);
+            if (ev.payload.w < -1.5 && ev.payload.z > 0.0 && r2 < 1.0) {
+                let water = shore_height(world.y, sp.bath_dims_pad.z, sp.water.x, sp.water.y, sp.water.z) + h;
+                if (water > ev.payload.x && water < ev.payload.y) {
+                    // Opposing centre and rim displace water without a net volume source.
+                    kick.y += ev.payload.z * (1.0 - r2) * (3.0*r2 - 1.0) * 2.2 * ev.footprint.w / mass;
+                }
+            }
             continue;
         }
-        let d = (world - ev.footprint.xy) / max(ev.footprint.z, 0.05);
         let w = max(0.0, 1.0 - dot(d, d));
         kick += ev.payload.xyz * (w * w * ev.footprint.w / mass);
     }
@@ -223,7 +230,7 @@ fn sample_ocean_band(xz: vec2<f32>, band: u32) -> OceanField {
         mix(mix(a.slopes, e.slopes, f.x), mix(c.slopes, d.slopes, f.x), f.y),
     );
     if (band == 0u && sp.bath_dims_pad.w > 0.001) {
-        let dir = vec2<f32>(0.8, 0.6);
+        let dir = vec2<f32>(-0.96, 0.28);
         let k = 0.019635;
         let omega = sqrt(GRAVITY * k);
         let phase = k * dot(dir, xz) - omega * sp.bath_dims_pad.z;
@@ -254,31 +261,6 @@ fn old_foam(cell: vec2<i32>) -> vec4<f32> {
     return foam_in[ring_idx(cell)];
 }
 
-fn swash_pulse(ph: f32) -> vec2<f32> {
-    let f = fract(ph);
-    if (f < 0.26) {
-        let u = f / 0.26;
-        let h = pow(sin(u * 1.5707963), 1.35);
-        let rush = sin(u * 3.14159265);
-        return vec2<f32>(h, rush);
-    }
-    let u = (f - 0.26) / 0.74;
-    return vec2<f32>(pow(1.0 - u, 1.65), 0.0);
-}
-
-fn eval_swash(xz: vec2<f32>, t: f32) -> vec3<f32> {
-    let bay_bend = xz.y * 0.022 + 0.16 * sin(xz.y * 0.14 + 0.5) + 0.08 * cos(xz.y * 0.31 - 0.4) - xz.x * 0.028;
-    let p1 = swash_pulse(t * 0.165 + bay_bend);
-    let p2 = swash_pulse(t * 0.102 - bay_bend * 0.65 + 0.37);
-    let tide = sp.water.x;
-    let lift = tide + 0.02 + p1.x * 0.21 + p2.x * 0.17;
-    let rush = clamp(p1.y * 0.80 + p2.y * 0.65, 0.0, 1.0);
-    let p1_prev = swash_pulse(t * 0.165 - 0.24 + bay_bend).x;
-    let p2_prev = swash_pulse(t * 0.102 - 0.18 - bay_bend * 0.65 + 0.37).x;
-    let wet_env = max(lift + 0.05, tide + 0.22 + max(p1.x, p1_prev * 0.90) * 0.14 + max(p2.x, p2_prev * 0.94) * 0.14);
-    return vec3<f32>(lift, rush, wet_env);
-}
-
 @compute @workgroup_size(16, 16)
 fn foam_step(@builtin(global_invocation_id) id: vec3<u32>) {
     let n = sp.origin_size_count.z;
@@ -299,20 +281,20 @@ fn foam_step(@builtin(global_invocation_id) id: vec3<u32>) {
     // 2. Total wave elevation (FFT + 2D PDE + asymmetric surging swash bore!)
     let wcur = wave_in[ring_idx(cell)];
     var vel = wcur.zw;
-    var wave_h = wcur.x;
+    var wave_h = 0.0;
     for (var b: u32 = 0u; b < 3u; b = b + 1u) {
         let band = sample_ocean_band(xz, b);
         vel += band.slopes.zw;
         wave_h += band.disp.y;
     }
     let bed_h = sample_bath(xz);
-    let still_depth = max(0.0, sp.water.x - bed_h);
-    let swash_zone = 1.0 - smoothstep(0.15, 2.4, still_depth);
-    let sw = eval_swash(xz, t);
-    let total_h = wave_h * mix(0.22, 1.0, smoothstep(-0.18, 1.4, still_depth)) + mix(sp.water.x, sw.x, swash_zone);
+    let surface = surface_sample(xz, bed_h, sp.bath_dims_pad.z, sp.water.x,
+                                 sp.water.y, sp.water.z, wave_h, wcur.x);
+    let swash_zone = 1.0 - surface.offshore;
+    let total_h = surface.height;
 
     // 3. Semi-Lagrangian backtrace of persistent foam (drifts onshore on rush, backwash on retreat!)
-    let swash_flow = vec2<f32>(-1.8 * sw.y + 0.45 * (1.0 - sw.y), 0.0) * swash_zone;
+    let swash_flow = vec2<f32>(-1.8 * surface.rush + 0.45 * (1.0 - surface.rush), 0.0) * swash_zone;
     let back = vec2<f32>(cell) - dt * (vel + swash_flow) / dx;
     let b0 = vec2<i32>(floor(back));
     let f = fract(back);
@@ -329,7 +311,7 @@ fn foam_step(@builtin(global_invocation_id) id: vec3<u32>) {
     let contact_splash = smoothstep(0.035, 0.22, abs(wcur.x) + length(wcur.zw) * 0.18);
 
     let whitecap = (1.0 - smoothstep(0.18, 0.72, jac)) * 7.5;
-    let shore_inj = bore_band * (5.5 + 14.0 * sw.y) + breaker_band * (2.5 + 6.5 * sw.y) + contact_splash * 8.0;
+    let shore_inj = surf_energy(sp.water.y) * (bore_band * (5.5 + 14.0 * surface.rush) + breaker_band * (2.5 + 6.5 * surface.rush)) + contact_splash * 8.0;
     var next_foam = select(
         0.0,
         clamp(drift_foam * exp(-0.92 * dt) + (whitecap + shore_inj) * dt, 0.0, 0.96),
@@ -354,7 +336,7 @@ fn foam_step(@builtin(global_invocation_id) id: vec3<u32>) {
                 // advancing swash intersects part of the animal or shell bed.
                 if (d < 1.6 && depth > 0.005 && total_h > ev.payload.x && total_h < ev.payload.y) {
                     let rim = 1.0 - smoothstep(0.0, 0.65, abs(d - 0.90));
-                    next_foam = min(0.96, next_foam + rim * sw.y * dt * 24.0);
+                    next_foam = min(0.96, next_foam + rim * (surface.rush + ev.payload.z) * dt * 24.0);
                 }
             } else if (d < 1.2) {
                 let stamp = 1.0 - smoothstep(0.15, 1.15, d);

@@ -36,6 +36,7 @@ struct FrameUniforms {
     bath_meta: vec4<f32>,         // x = w, y = h, z = swell_amp, w = wind_factor
     clip_center: vec4<f32>,       // x = cx, y = cz, z = csm_split, w = exposure
     ui_fx: vec4<f32>,             // x = backdrop blur, y = daylight, z = moon active
+    weather: vec4<f32>,           // shallow wave limit, cloud time, wind ratio, base reflectance
     celestial: vec4<f32>,         // xyz = linear light RGB, w = mean water level
 };
 
@@ -132,31 +133,6 @@ fn micro_bubble_layer(p: vec2<f32>) -> vec4<f32> {
 }
 
 // Shared asymmetric swash bore: fast surging wave rush onto beach, slow glossy retreat!
-fn swash_pulse(ph: f32) -> vec2<f32> {
-    let f = fract(ph);
-    if (f < 0.26) {
-        let u = f / 0.26;
-        let h = pow(sin(u * 1.5707963), 1.35);
-        let rush = sin(u * 3.14159265);
-        return vec2<f32>(h, rush);
-    }
-    let u = (f - 0.26) / 0.74;
-    return vec2<f32>(pow(1.0 - u, 1.65), 0.0);
-}
-
-fn eval_swash(xz: vec2<f32>, t: f32) -> vec3<f32> {
-    let bay_bend = xz.y * 0.022 + 0.16 * sin(xz.y * 0.14 + 0.5) + 0.08 * cos(xz.y * 0.31 - 0.4) - xz.x * 0.028;
-    let p1 = swash_pulse(t * 0.165 + bay_bend);
-    let p2 = swash_pulse(t * 0.102 - bay_bend * 0.65 + 0.37);
-    let tide = frame.celestial.w;
-    let lift = tide + 0.02 + p1.x * 0.21 + p2.x * 0.17;
-    let rush = clamp(p1.y * 0.80 + p2.y * 0.65, 0.0, 1.0);
-    let p1_prev = swash_pulse(t * 0.165 - 0.24 + bay_bend).x;
-    let p2_prev = swash_pulse(t * 0.102 - 0.18 - bay_bend * 0.65 + 0.37).x;
-    let wet_env = max(lift + 0.05, tide + 0.22 + max(p1.x, p1_prev * 0.90) * 0.14 + max(p2.x, p2_prev * 0.94) * 0.14);
-    return vec3<f32>(lift, rush, wet_env);
-}
-
 fn sample_bath(xz: vec2<f32>) -> f32 {
     let uv = clamp((xz - frame.bath_rect.xy) * frame.bath_rect.zw, vec2<f32>(0.0), vec2<f32>(0.9999));
     let w = i32(frame.bath_meta.x);
@@ -193,7 +169,7 @@ fn sample_ocean_band(xz: vec2<f32>, band: u32) -> OceanField {
         mix(mix(a.slopes, e.slopes, f.x), mix(c.slopes, d.slopes, f.x), f.y),
     );
     if (band == 0u && frame.bath_meta.z > 0.001) {
-        let dir = vec2<f32>(0.8, 0.6);
+        let dir = vec2<f32>(-0.96, 0.28);
         let k = 0.019635;
         let omega = sqrt(GRAVITY * k);
         let phase = k * dot(dir, xz) - omega * frame.eye_time.w;
@@ -226,6 +202,7 @@ struct WaterVertex {
     @location(4) bed_y: f32,
     @location(5) view_z: f32,
     @location(6) wave_xz: vec2<f32>,
+    @location(7) spectral_rush: vec2<f32>,
 };
 
 fn wave_band_weight(band: u32, radius: f32) -> f32 {
@@ -244,15 +221,12 @@ fn water_vs(@builtin(vertex_index) id: u32) -> WaterVertex {
 
     // Real 2D bathymetry at vertex for shoaling & shore wave damping
     let bed_h = sample_bath(xz);
-    let still_depth = max(0.0, frame.celestial.w - bed_h);
-    let shoal_amp = smoothstep(-0.18, 1.45, still_depth);
-    let shoal_horiz = smoothstep(0.0, 1.8, still_depth);
 
     // Local 2D Wave PDE contact field (16m x 16m around player)
     let origin = vec2<i32>(i32(frame.sim_grid.x), i32(frame.sim_grid.y));
     let c = vec2<i32>(round(xz / dx)) - origin;
     let edge = min(min(c.x, c.y), min((n - 1) - c.x, (n - 1) - c.y));
-    let local_w = smoothstep(0.0, 6.0, f32(edge)) * smoothstep(-0.10, 0.25, still_depth);
+    let local_w = smoothstep(0.0, 6.0, f32(edge));
 
     let h_c = wave_state[ring_addr(c)].x;
     let h_px = wave_state[ring_addr(c + vec2<i32>(1, 0))].x;
@@ -260,8 +234,7 @@ fn water_vs(@builtin(vertex_index) id: u32) -> WaterVertex {
     let h_pz = wave_state[ring_addr(c + vec2<i32>(0, 1))].x;
     let h_mz = wave_state[ring_addr(c - vec2<i32>(0, 1))].x;
 
-    var pos = vec3<f32>(xz.x, h_c * local_w, xz.y);
-    var local_slope = local_w * vec2<f32>(h_px - h_mx, h_pz - h_mz) / (2.0 * dx);
+    var disp = vec3<f32>(0.0);
     var spectral_slope = vec2<f32>(0.0);
     var rough = 0.032;
 
@@ -269,40 +242,35 @@ fn water_vs(@builtin(vertex_index) id: u32) -> WaterVertex {
     for (var b: u32 = 0u; b < 3u; b = b + 1u) {
         let w = wave_band_weight(b, radius);
         let band = sample_ocean_band(xz, b);
-        let damp_y = mix(0.28, 1.0, shoal_amp);
-        pos.x += w * band.disp.x * shoal_horiz;
-        pos.z += w * band.disp.z * shoal_horiz;
-        pos.y += w * band.disp.y * damp_y;
-        spectral_slope += w * band.slopes.xy * damp_y;
+        disp += w * band.disp.xyz;
+        spectral_slope += w * band.slopes.xy;
         rough += 0.042 * (1.0 - w) * frame.bath_meta.w;
     }
 
-    // Dramatic asymmetric swash bore: surges rapidly 3.5-5m onto the curved beach, then slowly drains!
-    let sw = eval_swash(xz, frame.eye_time.w);
-    let swash_zone = 1.0 - smoothstep(0.15, 2.4, still_depth);
-    let pre_depth = sw.x - bed_h;
-    // Steep frothy curling bore lip on the rushing front edge of incoming waves!
-    let bore_band = smoothstep(-0.08, 0.04, pre_depth) * (1.0 - smoothstep(0.05, 0.26, max(pre_depth, 0.0)));
-    let bore_lip = sw.y * 0.048 * bore_band;
-    let astronomical_tide = frame.celestial.w;
-    pos.y += astronomical_tide + (sw.x - astronomical_tide + bore_lip) * swash_zone;
-    local_slope.x -= sw.y * 0.34 * bore_band * swash_zone;
+    let surface = surface_sample(xz, bed_h, frame.eye_time.w, frame.celestial.w,
+                                 frame.weather.z, frame.weather.x, disp.y, h_c * local_w);
+    // Bound horizontal chop in storms and pin the wet/dry edge to the beach.
+    let shift = disp.xz * surface.offshore / sqrt(1.0 + dot(disp.xz, disp.xz) * 4.0);
+    let pos = vec3<f32>(xz.x + shift.x, surface.height, xz.y + shift.y);
+    let local_slope = surface.slope + surface.contact_weight * local_w
+                    * vec2<f32>(h_px - h_mx, h_pz - h_mz) / (2.0 * dx);
+    spectral_slope *= surface.spectral_weight;
 
     // GPU-advected foam from local interaction patch + surging bore & offshore whitecaps
     let local_foam = foam_state[ring_addr(c)].x * local_w;
     let far_depth = pos.y - bed_h;
     let far_bore = (1.0 - smoothstep(0.015, 0.22, max(far_depth, 0.0)))
                  * smoothstep(0.004, 0.04, far_depth)
-                 * (0.48 + 0.52 * sw.y);
+                 * (0.48 + 0.52 * surface.rush);
     let far_shore = (1.0 - smoothstep(0.14, 0.50, max(far_depth, 0.0)))
                   * smoothstep(0.06, 0.18, far_depth)
-                  * (0.28 + 0.42 * sw.y);
+                  * (0.28 + 0.42 * surface.rush);
     let far_crest = smoothstep(0.36, 0.75, pos.y - frame.celestial.w + length(local_slope + spectral_slope) * 0.35)
-                  * frame.bath_meta.w * (1.0 - local_w) * 0.55;
-    let foam_cov = clamp(max(local_foam, (far_bore + far_shore) * (1.0 - local_w * 0.45)) + far_crest, 0.0, 0.98);
+                  * frame.bath_meta.w * 0.55;
+    let foam_cov = clamp(max(local_foam, (far_bore + far_shore) * surf_energy(frame.weather.z) * (1.0 - local_w * 0.45)) + far_crest, 0.0, 0.98);
 
     let clip = frame.view_proj * vec4<f32>(pos, 1.0);
-    return WaterVertex(clip, pos, local_slope, foam_cov, rough, bed_h, clip.w, xz);
+    return WaterVertex(clip, pos, local_slope, foam_cov, rough, bed_h, clip.w, xz, vec2<f32>(surface.spectral_weight, surface.rush));
 }
 
 // ---------------------------------------------------------------------------
@@ -322,8 +290,8 @@ fn capillary_gradient(p: vec2<f32>) -> vec2<f32> {
 
 fn capillary_micro_slope(xz: vec2<f32>, dist: f32, footprint: f32) -> vec2<f32> {
     let t = frame.eye_time.w;
-    let fade_far = (1.0 - smoothstep(16.0, 110.0, dist)) * (0.55 + 0.55 * frame.bath_meta.w);
-    let fade_ultra = (1.0 - smoothstep(4.0, 32.0, dist)) * (0.65 + 0.45 * frame.bath_meta.w);
+    let fade_far = (1.0 - smoothstep(16.0, 110.0, dist)) * 1.1 * sqrt(frame.bath_meta.w);
+    let fade_ultra = (1.0 - smoothstep(4.0, 32.0, dist)) * 1.1 * sqrt(frame.bath_meta.w);
     if (fade_far <= 0.004) {
         return vec2<f32>(0.0);
     }
@@ -490,7 +458,7 @@ fn sample_water_shadow(world_pos: vec3<f32>, view_z: f32) -> f32 {
     let in_f = uv_f.x > 0.01 && uv_f.x < 0.99 && uv_f.y > 0.01 && uv_f.y < 0.99 && ndc_f.z > 0.001 && ndc_f.z < 0.999;
     let s_f = select(1.0, textureSampleCompare(csm_far_tex, shadow_samp, clamp(uv_f, vec2<f32>(0.001), vec2<f32>(0.999)), clamp(ndc_f.z - 0.0018, 0.0, 1.0)), in_f);
 
-    if (frame.screen_flags.z < 0.5) {
+    if (frame.screen_flags.z <= 0.0) {
         return 1.0;
     }
     let split = frame.clip_center.z;
@@ -510,7 +478,7 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
     let view = view_vec / max(dist, 1e-4);
     let sun = normalize(frame.sun_dir_int.xyz);
     let sun_int = frame.sun_dir_int.w;
-    let skylight = mix(0.09, 1.0, frame.ui_fx.y);
+    let skylight = mix(0.035, 1.0, frame.ui_fx.y);
     let sunset = clamp(1.0 - clamp(sun.y, 0.0, 1.0) * 1.55, 0.0, 1.0);
     let sun_col = frame.celestial.rgb * sun_int * 1.65;
 
@@ -519,8 +487,7 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
     // Highlights follow the same field across triangles and clipmap levels.
     let offset = abs(v.wave_xz - frame.clip_center.xy);
     let radius = max(offset.x, offset.y);
-    let still_depth = max(0.0, frame.celestial.w - sample_bath(v.wave_xz));
-    let damping = mix(0.28, 1.0, smoothstep(-0.18, 1.45, still_depth));
+    let damping = v.spectral_rush.x;
     let wavelengths = array<f32, 3>(4.0, 0.5, 0.0625);
     var slope = v.local_slope + capillary_micro_slope(v.world.xz, dist, footprint);
     for (var band = 0u; band < 3u; band += 1u) {
@@ -541,8 +508,7 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
         let tir = length(refr_air) < 0.001;
         let f_uw = 0.02 + 0.98 * pow(1.0 - cos_i, 4.0);
         let uw_refl = skylight * vec3<f32>(0.015, 0.11, 0.15) * (0.6 + 0.4 * max(sun.y, 0.1));
-        let depth = max(0.0, frame.celestial.w - frame.eye_time.y);
-        let deep_water = skylight * vec3<f32>(0.016, 0.135, 0.175) * exp(-max(depth - 3.0, 0.0) * 0.062);
+        let deep_water = underwater_haze(-view);
         let water_path = max(0.0, dist - 2.0);
         let trans = exp(-vec3<f32>(0.26, 0.088, 0.050) * water_path);
         if (tir) {
@@ -563,7 +529,7 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
     }
     let ndv = clamp(dot(n, view), 0.001, 1.0);
     let shadow_weight = smoothstep(0.0, 0.22, sun_int);
-    let shadow = mix(1.0, sample_water_shadow(v.world, v.view_z), shadow_weight);
+    let shadow = mix(1.0, sample_water_shadow(v.world, v.view_z), shadow_weight * frame.screen_flags.z);
 
     // 1. True Screen-Space Refraction with Foreground-Occlusion Leak Rejection!
     let depth_diff = max(0.0, opaque_z - v.view_z);
@@ -616,7 +582,7 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
                 * (1.0 - smoothstep(0.18, 0.62, footprint * 26.0));
     if (sp_fade > 0.01) {
         let sparkle_uv = v.world.xz * 26.0 + vec2<f32>(frame.eye_time.w * 1.4, -frame.eye_time.w * 0.9);
-        let sparkle_slope = capillary_gradient(sparkle_uv) * 0.11;
+        let sparkle_slope = capillary_gradient(sparkle_uv) * 0.11 * sqrt(frame.bath_meta.w) * (1.0 - smoothstep(0.006, 0.02, footprint));
         let micro_wn = normalize(n + vec3<f32>(sparkle_slope.x, 0.0, sparkle_slope.y));
         let h_a = value_noise(sparkle_uv + vec2<f32>(37.1, 91.7));
         let star = pow(max(dot(micro_wn, h_vec), 0.0), 220.0) * smoothstep(0.62, 0.98, h_a);
@@ -624,7 +590,7 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
     }
 
     // 4. Art-directed Fresnel response, with stronger reflections at oblique angles.
-    let fresnel = mix(0.09, 0.98, pow(1.0 - ndv, 3.5));
+    let fresnel = mix(frame.weather.w, 0.98, pow(1.0 - ndv, 3.5));
 
     // 5. Backlit Wave-Crest Subsurface Scattering (translucent jade-emerald crests!)
     let crest_h = clamp((v.world.y - frame.celestial.w + 0.05) * 2.4, 0.0, 0.85);
@@ -641,22 +607,22 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
         let swash_depth = max(0.0, geom_depth);
         let near_shore = swash_depth < 0.55;
         if (v.foam_cov > 0.05 || near_shore) {
-            let sw = eval_swash(v.world.xz, t);
+            let rush = v.spectral_rush.y;
             let breakup = fbm2(v.world.xz * 0.62 + vec2<f32>(t * 0.12, -t * 0.06));
             let bore_lip_mask = (1.0 - smoothstep(0.008, 0.11, swash_depth)) * smoothstep(0.001, 0.022, swash_depth)
-                              * (0.62 + 0.55 * sw.y);
+                              * (0.62 + 0.55 * rush);
             let surf_ripple = smoothstep(0.38, 0.88, 0.5 + 0.5 * sin(swash_depth * 26.0 - t * 3.0 + breakup * 6.5));
             let flow = sample_ocean_band(v.world.xz, 1u).slopes.zw;
             let f_layers = evaluate_foam_layers(v.world.xz, flow, t);
             let lace = f_layers.x;
             let recede_arc = (1.0 - smoothstep(0.06, 0.36, swash_depth)) * smoothstep(0.025, 0.11, swash_depth)
                            * surf_ripple * (0.45 + 0.55 * lace) * 0.72;
-            let foam_raw = clamp(max(v.foam_cov * 0.62, bore_lip_mask * 1.12) + recede_arc * 0.55, 0.0, 0.98);
+            let foam_raw = clamp(max(v.foam_cov * 0.62, bore_lip_mask * 1.12 * surf_energy(frame.weather.z)) + recede_arc * 0.55 * surf_energy(frame.weather.z), 0.0, 0.98);
             let thin_edge = smoothstep(0.003, 0.028, max(optical_path, geom_depth));
 
             if (foam_raw * thin_edge > 0.04) {
                 let warp = vec2<f32>(breakup - 0.5, fbm2(v.world.xz * 1.35 - vec2<f32>(t * 0.15, t * 0.09)) - 0.5) * 0.42;
-                let p_bub = v.world.xz + warp + vec2<f32>(sw.y * 0.25, 0.0);
+                let p_bub = v.world.xz + warp + vec2<f32>(rush * 0.25, 0.0);
 
                 // Layer A: Subtle submerged milky-turquoise aerated plume only right under crashing bore
                 let sub_veil = smoothstep(0.24, 0.78, foam_raw * (0.58 + 0.52 * breakup)) * thin_edge;
@@ -712,8 +678,8 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
 
     // Match aerial perspective fog at far horizon (512m) for seamless sea-to-sky blend
     let fog_t = 1.0 - exp(-max(dist - 35.0, 0.0) * 0.0044);
-    let fog_col = physical_sky_color(safe_normalize3(vec3<f32>(-view.x, 0.04, -view.z), vec3<f32>(0.0, 0.04, 1.0)));
-    water_col = mix(water_col, fog_col, clamp(fog_t, 0.0, 0.82));
+    let fog_col = physical_sky_color(-view);
+    water_col = mix(water_col, fog_col, max(fog_t, smoothstep(220.0, 450.0, dist)));
 
     let safe_col = select(vec3<f32>(0.0), clamp(water_col, vec3<f32>(0.0), vec3<f32>(24.0)), all(water_col == water_col));
     return vec4<f32>(safe_col, 1.0);

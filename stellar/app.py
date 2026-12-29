@@ -393,7 +393,7 @@ class App:
         if self.game.fishing.state == "qte":
             self.game.cancel_fishing(now)
             return
-        if not self.game.interact_nearby(self.ocean.camera, now):
+        if self.game.equipment_enabled and not self.game.interact_nearby(self.ocean.camera, now):
             self.game.toggle_rod_gun(now)
 
     def cycle_equipment(self, delta=1):
@@ -450,7 +450,7 @@ class App:
         self.choice.open("选择加工料理", options, lambda rid: self.game.cook_recipe(rid, self._now or time.monotonic()))
 
     def game_hud_text(self):
-        if not self.game.enabled:
+        if not self.game.enabled or not self.game.equipment_enabled:
             return ""
         wname = WEAPONS[self.game.weapon]["name"]
         loc_map = {"walk": "步行", "swim": "游泳", "dive": "潜水"}
@@ -895,7 +895,7 @@ class App:
             image = overlay.apply(image, overlay.draw(
                 self.menu, *self.display_size, self.hud_text(),
                 game_hud=self.game_hud_text() if show_game_hud else "",
-                crosshair=(self.game.enabled and self.game.weapon != "rod"
+                crosshair=(self.game.enabled and self.game.equipment_enabled and self.game.weapon != "rod"
                            and self.game.fishing.state != "qte"
                            and not self.ocean.third_person
                            and self.placing is None and not self.has_overlay()
@@ -1142,6 +1142,10 @@ def build_menu(app: App):
              text=lambda: f"shot-{app.shot_index:03d}.png"),
     ])
 
+    app.pending_shot = []
+    pages = [modelling, storage, editing, transform, lighting, roaming, recording]
+    if not app.game.equipment_enabled:
+        return Menu(pages)
     fishery = Page("渔场", [
         item("抛竿/收竿钓鱼", run=lambda: (setattr(app.menu, "open", False), app.game.cast_rod(app.ocean.camera, 0.0, app._now or time.monotonic())),
              text=lambda: app.game.fishing.state),
@@ -1163,8 +1167,7 @@ def build_menu(app: App):
         item("当前背包", run=lambda: app.note(f"生鱼:{app.game.raw_summary()} | 料理:{app.game.cooked_summary()}"),
              text=lambda: f"已捕{app.game.total_caught}"),
     ])
-    app.pending_shot = []
-    return Menu([modelling, storage, editing, transform, lighting, roaming, recording, fishery])
+    return Menu([*pages, fishery])
 
 
 def _strafe(app, metres):

@@ -17,7 +17,10 @@ import random
 
 import numpy as np
 
-from .desktop_coast import CHUNK, CHUNK_COUNT, COAST_LIMIT, CoastClock, MarineChunk, coastal_chunk, tide_height
+from .desktop_coast import (
+    CHUNK, CHUNK_COUNT, COAST_LIMIT, DEFAULT_WIND, PIER_DECK, PIER_LANDING, PIER_LENGTH, PIER_START,
+    CoastClock, MarineChunk, coastal_chunk, pier_height, tide_height, wave_limit,
+)
 from .scene import Material, Mesh, Transform, cone, cube, cylinder, frustum, prism, sphere
 
 
@@ -493,6 +496,17 @@ class FishingState:
     leap_shot: bool = False
 
 
+# Height above centre (including fins and the GPU wing stroke), depth below,
+# and minimum distance offshore needed to fit between the lowest trough and bed.
+FISH_CLEARANCE = {
+    "silverside": (.23, .22, 20.),
+    "butterflyfish": (.52, .52, 23.),
+    "mackerel": (.35, .42, 22.),
+    "stingray": (.31, .55, 24.),
+    "moon_jelly": (.40, 1.02, 26.),
+}
+
+
 @dataclass
 class FishEntity:
     species: str
@@ -522,7 +536,11 @@ class FishEntity:
         self.flee_dz = away_z / d
         self.flee_timer = max(self.flee_timer, duration)
 
-    def update(self, t, dt, bottom_fn, *, level=0.0, shore=None, respawn_clock=None):
+    def submerged_y(self, trough):
+        return min(self.y, trough - FISH_CLEARANCE[self.species][0])
+
+    def update(self, t, dt, bottom_fn, *, level=0.0, shore=None, respawn_clock=None,
+               wave_depth=wave_limit(DEFAULT_WIND)):
         if not self.alive:
             if (t if respawn_clock is None else respawn_clock) >= self.respawn_at:
                 self.alive = True
@@ -554,8 +572,8 @@ class FishEntity:
         if shore is not None:
             self.z = min(COAST_LIMIT-.5, max(-COAST_LIMIT+.5, self.z))
             # Leave space for the fish at low tide, even during a flight burst.
-            if self.x < 20:
-                clearance = 12.0 if self.species == "silverside" else 16.0
+            _, lower, clearance = FISH_CLEARANCE[self.species]
+            if self.x < 30:
                 self.x = max(self.x, shore(self.z) + clearance)
         self.yaw = math.atan2(dx, dz)
         bed = float(bottom_fn(self.x, self.z))
@@ -567,8 +585,8 @@ class FishEntity:
             small = self.species == "silverside"
             if small:
                 bob += .46 * max(0., math.cos(.81*a + self.phase))**4
-            self.y = min(level - (.105 if small else .32),
-                         max(bed + (.15 if small else .35), level + self.depth_y + bob))
+            self.y = max(bed + lower, level + self.depth_y + bob)
+            self.y = self.submerged_y(level - wave_depth)
 
 
 @dataclass
@@ -611,7 +629,7 @@ class Ripple:
 class FisheryGame:
     """How to Fish gameplay state, fishing QTE, coastal forest/reefs & 3D collision."""
 
-    def __init__(self, bottom_fn):
+    def __init__(self, bottom_fn, *, equipment_enabled=True):
         self.bottom_fn = bottom_fn
         self.enabled = True
         self.collision_enabled = True
@@ -620,12 +638,14 @@ class FisheryGame:
         self.sections = []
         self.habitats = []
         self.surface_wakes = []
+        self.wave_depth = wave_limit(DEFAULT_WIND)
         self.cabin_scale = (1.0, 1.0, 1.0)
         self.coins = 50
         self.ammo = 16
-        self.weapon = "rod"
+        self.equipment_enabled = equipment_enabled
         self.last_gun = "harpoon"
-        self.unlocked = ["rod", "harpoon"]
+        self.weapon = "rod" if equipment_enabled else None
+        self.unlocked = ["rod", "harpoon"] if equipment_enabled else []
         self.raw_fish = {k: 0 for k in SPECIES_INFO}
         self.cooked = {r["id"]: 0 for r in RECIPES}
         # self.mission_index = 0
@@ -767,10 +787,11 @@ class FisheryGame:
         shoreline = {"mudskipper": (.25, .23), "crab": (.19, .34), "horseshoe": (.16, .28),
                      "barnacles": (.17, .30), "mussels": (.14, .30), "starfish": (.11, .33),
                      "seaweed": (.33, .22)}
-        for kind, x, y, z, scale, _ in self.habitats:
-            if kind in shoreline:
+        for site in self.habitats:
+            kind, _, y, z, scale, _ = site
+            if kind in shoreline and y > -1.5:
                 height, radius = shoreline[kind]
-                self.sections[coastal_chunk(z)].intertidal.append((x, y, z, height*scale, radius*scale))
+                self.sections[coastal_chunk(z)].intertidal.append((site, height*scale, radius*scale))
         template = self._spawn_fish_population()
         self.fish = []
         for index, section in enumerate(self.sections):
@@ -778,7 +799,8 @@ class FisheryGame:
             for source in template:
                 z = index * CHUNK - COAST_LIMIT + source.anchor_z % CHUNK
                 # Avoid piling whole shoals up along the shallow-water clearance line.
-                x = max(6.5, shore(z) + source.anchor_x + 6.0)
+                clearance = FISH_CLEARANCE[source.species][2]
+                x = shore(z) + clearance + source.radius_x + .6 * (source.anchor_x - 7.2)
                 fish = replace(source, section=index, anchor_x=x, anchor_z=z,
                                phase=rng.uniform(0, math.tau))
                 fish.update(0, 0, self.bottom_fn, shore=shore)
@@ -811,11 +833,11 @@ class FisheryGame:
             for fish in section.fish:
                 ox, oz = fish.x, fish.z
                 fish.update(section.motion_time, step, self.bottom_fn, level=level,
-                            shore=self.shore, respawn_clock=sim_time)
+                            shore=self.shore, respawn_clock=sim_time, wave_depth=self.wave_depth)
                 if not fish.alive or not player or abs(fish.x-player.x) > 8 or abs(fish.z-player.z) > 8:
                     continue
                 depth = level - fish.y
-                reach = .55 if fish.species == "silverside" else .8
+                reach = .75 if fish.species == "silverside" else .95
                 if depth >= reach:
                     continue
                 dx, dz = fish.x-ox, fish.z-oz
@@ -848,6 +870,8 @@ class FisheryGame:
 
     # -- Equipment Switching ---------------------------------------------
     def cycle_weapon(self, now=0.0, delta=1):
+        if not self.equipment_enabled:
+            return None
         if self.fishing.state in ("casting", "waiting", "qte"):
             self.cancel_fishing(now, silent=True)
         idx = self.unlocked.index(self.weapon)
@@ -858,6 +882,8 @@ class FisheryGame:
         return self.weapon
 
     def toggle_rod_gun(self, now=0.0):
+        if not self.equipment_enabled:
+            return self.weapon
         if self.fishing.state in ("casting", "waiting", "qte"):
             self.cancel_fishing(now, silent=True)
         if self.weapon == "rod":
@@ -868,6 +894,8 @@ class FisheryGame:
         return self.weapon
 
     def buy_ammo(self, now=0.0):
+        if not self.equipment_enabled:
+            return False
         if self.ammo == 0 and self.coins < 20:
             self.ammo += 8
             self.announce("营地紧急补给 +8 发弹药 (免费)", now)
@@ -881,6 +909,8 @@ class FisheryGame:
         return True
 
     def unlock_weapon(self, weapon_id, now=0.0):
+        if not self.equipment_enabled:
+            return False
         spec = WEAPONS[weapon_id]
         if weapon_id in self.unlocked:
             self.weapon = weapon_id
@@ -902,6 +932,8 @@ class FisheryGame:
     # -- Fishing Rod + Dual-Stick QTE Flow -------------------------------
     def cast_rod(self, camera, sim_time=0.0, now=0.0):
         """Cast fishing line onto water ahead of the player."""
+        if not self.equipment_enabled:
+            return False
         if camera.height < self.sea_level - 0.2:
             self.announce("水下无法甩竿，请上浮到水面或站在栈桥上!", now)
             return False
@@ -1049,6 +1081,8 @@ class FisheryGame:
         return self.fire(camera, now, aim_offset=aim_offset)
 
     def fire(self, camera, now=0.0, aim_offset=0.1968):
+        if not self.equipment_enabled:
+            return False
         if self.fire_cooldown > 0.0:
             return False
         active_gun = self.last_gun if self.weapon == "rod" else self.weapon
@@ -1090,6 +1124,8 @@ class FisheryGame:
 
     # -- Cooking & Missions ----------------------------------------------
     def cook_recipe(self, recipe_id=None, now=0.0):
+        if not self.equipment_enabled:
+            return False
         candidates = ([next(r for r in RECIPES if r["id"] == recipe_id)]
                       if recipe_id else list(reversed(RECIPES)))
         for rec in candidates:
@@ -1109,6 +1145,8 @@ class FisheryGame:
         return None
 
     def deliver_or_sell(self, now=0.0):
+        if not self.equipment_enabled:
+            return False
         # m = self.current_mission()
         # if self.cooked.get(m["dish"], 0) >= m["need"]:
             # self.cooked[m["dish"]] -= m["need"]
@@ -1140,6 +1178,8 @@ class FisheryGame:
 
     # -- Contextual Station Interaction ----------------------------------
     def nearby_station(self, camera):
+        if not self.equipment_enabled:
+            return None, ""
         cx, cz = camera.x, camera.z
         stations = [
             ("grill", self.grill_pos, 2.8, "营地烤炉: 按 X 烹饪料理"),
@@ -1198,6 +1238,26 @@ class FisheryGame:
                     self._last_scare_msg = now
                     self.announce("游泳水声惊走了周围的鱼群!", now)
 
+        if self.equipment_enabled:
+            self._step_fishing(dt, sim_time, now)
+        self._step_schools(dt, sim_time, player_cam)
+        if self.projectiles and self.equipment_enabled:
+            self._step_projectiles(dt, sim_time, now)
+
+        # Update particles & ripples
+        alive_part = []
+        for pt in self.particles:
+            pt.age += dt
+            if pt.age < pt.life:
+                pt.x += pt.vx * dt
+                pt.y += pt.vy * dt
+                pt.z += pt.vz * dt
+                pt.vy -= 5.0 * dt
+                alive_part.append(pt)
+        self.particles = alive_part[-80:]
+        self.ripples = [r for r in self.ripples if 0.0 <= sim_time - r.born < 2.4][-16:]
+
+    def _step_fishing(self, dt, sim_time, now):
         level = self.sea_level
         # Update fishing rod state machine (casting -> waiting -> qte / leaping)
         f = self.fishing
@@ -1252,9 +1312,9 @@ class FisheryGame:
                 f.state = "idle"
                 self.weapon = "rod"
 
-        # Update 3D fish swimming
-        self._step_schools(dt, sim_time, player_cam)
-
+    def _step_projectiles(self, dt, sim_time, now):
+        level = self.sea_level
+        f = self.fishing
         # Update projectiles & check segment-vs-sphere hits against leaping fish + swimming fish
         alive_proj = []
         for p in self.projectiles:
@@ -1309,19 +1369,6 @@ class FisheryGame:
                 continue
             alive_proj.append(p)
         self.projectiles = alive_proj
-
-        # Update particles & ripples
-        alive_part = []
-        for pt in self.particles:
-            pt.age += dt
-            if pt.age < pt.life:
-                pt.x += pt.vx * dt
-                pt.y += pt.vy * dt
-                pt.z += pt.vz * dt
-                pt.vy -= 5.0 * dt
-                alive_part.append(pt)
-        self.particles = alive_part[-80:]
-        self.ripples = [r for r in self.ripples if 0.0 <= sim_time - r.born < 2.4][-16:]
 
     @staticmethod
     def _seg_sphere_hit(x0, y0, z0, x1, y1, z1, sx, sy, sz, rad):
@@ -1400,21 +1447,14 @@ class FisheryGame:
         if not self.door_open:
             boxes.append((cx + 1.90, cx + 2.18, gy + 0.18, gy + 2.18, cz - 0.64, cz + 0.64))
         if self.expanded_coast:
-            from .desktop_coast import PIER_DECK, PIER_LENGTH, PIER_START
             sx, _, sz = self.cabin_scale
             cabin_boxes = boxes[:15] + boxes[17:]
             boxes = [(cx + (a - cx) * sx, cx + (b - cx) * sx, y0, y1,
                       cz + (c - cz) * sz, cz + (d - cz) * sz)
                      for a, b, y0, y1, c, d in cabin_boxes]
-            boxes.extend((
-                (PIER_START, PIER_START + PIER_LENGTH, PIER_DECK - .24, PIER_DECK, pz - 1.12, pz + 1.12),
-                (PIER_START + .48, PIER_START + PIER_LENGTH - .4, PIER_DECK, PIER_DECK + .54,
-                 pz - 1.12, pz - .94),
-            ))
-            for i in range(10):
-                x = PIER_START - 5.0 + i * .50
-                top = .52 + (PIER_DECK - .52) * (i + 1) / 10
-                boxes.append((x, x + .50, top - .10, top, pz - 1.10, pz + 1.10))
+            # The landing and flat deck are a single continuous floor in resolve_move_3d.
+            boxes.append((PIER_START + .48, PIER_START + PIER_LENGTH - .4, PIER_DECK, PIER_DECK + .54,
+                          pz - 1.12, pz - .94))
         # Camp BBQ Grill, Fish-Prep Worktable, Ammo Crate & Mission Board
         gx, gz = self.grill_pos
         ggy = float(self.bottom_fn(gx, gz))
@@ -1441,7 +1481,7 @@ class FisheryGame:
 
         # 2. All 18 wooden pier pilings / mooring bollards along the 16.5m pier (solid above & underwater!)
         pz = self.pier_z
-        from .desktop_coast import PIER_DECK, PIER_POSTS
+        from .desktop_coast import PIER_POSTS
         pile_positions = PIER_POSTS if self.expanded_coast else (-6.8, -4.8, -2.8, -0.8, 1.2, 3.2, 5.2, 7.2, 9.4)
         for px in pile_positions:
             for sgn in (-1.0, 1.0):
@@ -1553,7 +1593,15 @@ class FisheryGame:
         foot_y = old_eye_y - body_h
         head_y = old_eye_y + head_clearance
 
+        def on_pier(px, pz, pad):
+            return (self.expanded_coast and PIER_LANDING - pad <= px <= PIER_START + PIER_LENGTH + pad
+                    and abs(pz - self.pier_z) <= 1.12 + pad)
+
         def blocked_xz(px, pz):
+            if on_pier(px, pz, radius):
+                deck = pier_height(px)
+                if deck > foot_y + step_allow + .02 and deck - .24 < head_y - .02:
+                    return True
             # 1. Axis-aligned solid boxes
             for x0, x1, y0, y1, z0, z1 in boxes:
                 if (x0 - radius) <= px <= (x1 + radius) and (z0 - radius) <= pz <= (z1 + radius):
@@ -1595,6 +1643,12 @@ class FisheryGame:
         support_y = float(self.bottom_fn(rx, rz))
         ceil_y = 1e6
         foot_pad = radius * 0.65
+        if on_pier(rx, rz, foot_pad):
+            deck = pier_height(rx)
+            if deck <= foot_y + step_allow + .14:
+                support_y = max(support_y, deck)
+            elif deck - .24 >= head_y - .18:
+                ceil_y = deck - .24
 
         for x0, x1, y0, y1, z0, z1 in boxes:
             if (x0 - foot_pad) <= rx <= (x1 + foot_pad) and (z0 - foot_pad) <= rz <= (z1 + foot_pad):
@@ -1860,7 +1914,7 @@ class FisheryGame:
                     Material(color=(0.96, 0.96, 0.94), roughness=0.30),
                     Transform((f.bob_x, f.bob_y - 0.04, f.bob_z)), emissive=0.15, tag="bobber", cast_shadow=False,
                 ))
-        elif include_viewmodel and self.enabled and self.weapon != "rod":
+        elif include_viewmodel and self.enabled and self.equipment_enabled and self.weapon != "rod":
             recoil_back = self.recoil * 0.14
             bob_y = math.sin(sim_time * 3.0) * 0.012
             origin = (np.array([eye_cam.x, eye_cam.height, eye_cam.z], np.float32)

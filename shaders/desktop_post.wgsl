@@ -24,6 +24,7 @@ struct FrameUniforms {
     bath_meta: vec4<f32>,
     clip_center: vec4<f32>,       // w = exposure
     ui_fx: vec4<f32>,             // x = backdrop blur, y = daylight, z = moon active
+    weather: vec4<f32>,           // shallow wave limit, cloud time, wind ratio, base reflectance
     celestial: vec4<f32>,         // xyz = linear light RGB, w = mean water level
 };
 
@@ -85,7 +86,7 @@ fn sanitize_rgb(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn ssao_fs(in: FsOut) -> @location(0) vec4<f32> {
-    if (frame.screen_flags.w < 0.5) {
+    if (frame.screen_flags.w <= 0.0) {
         return vec4<f32>(1.0);
     }
     let g = textureSampleLevel(gbuf_tex, samp, in.uv, 0.0);
@@ -134,7 +135,7 @@ fn ssao_fs(in: FsOut) -> @location(0) vec4<f32> {
     }
     // Relax half-res SSAO on sky-framed thin canopy silhouettes -> zero grainy dark halos around sky-through-leaves!
     let sky_relax = 1.0 - smoothstep(3.0, 8.0, sky_hits) * 0.78;
-    let ao = clamp(1.0 - (occ / 16.0) * 0.85 * sky_relax, 0.30, 1.0);
+    let ao = clamp(1.0 - (occ / 16.0) * 0.85 * frame.screen_flags.w * sky_relax, 0.30, 1.0);
     let safe_ao = select(1.0, ao, ao == ao);
     return vec4<f32>(safe_ao, safe_ao, safe_ao, 1.0);
 }
@@ -146,7 +147,7 @@ fn ssao_fs(in: FsOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn ssao_blur_fs(in: FsOut) -> @location(0) vec4<f32> {
-    if (frame.screen_flags.w < 0.5) {
+    if (frame.screen_flags.w <= 0.0) {
         return vec4<f32>(1.0);
     }
     let texel = 1.0 / vec2<f32>(textureDimensions(ssao_raw_tex));
@@ -179,7 +180,7 @@ fn ssao_blur_fs(in: FsOut) -> @location(0) vec4<f32> {
 @fragment
 fn ssao_apply_fs(in: FsOut) -> @location(0) vec4<f32> {
     let ao = textureSampleLevel(ao_apply_tex, samp, in.uv, 0.0).r;
-    return vec4<f32>(ao, ao, ao, 1.0);
+    return vec4<f32>(vec3<f32>(ao), 1.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -254,6 +255,18 @@ fn post_fs(in: FsOut) -> @location(0) vec4<f32> {
         hdr *= vig * vec3<f32>(0.88, 1.02, 1.06);
     }
 
+    let rain = smoothstep(3.0, 8.0, frame.weather.z);
+    if (rain > 0.0 && frame.cam_fwd.w < 0.5) {
+        let pixel = in.uv * frame.screen_flags.xy;
+        // Each slanted column has its own fall speed and phase.
+        let column = (pixel.x + pixel.y * .32) / 13.0;
+        let phase = fract(sin(floor(column) * 74.13) * 4375.17);
+        let fall = pixel.y / 79.0 + phase - frame.eye_time.w * (6.0 + phase * 4.0);
+        let seed = fract(sin(dot(vec2<f32>(floor(column), floor(fall)), vec2<f32>(13.57, 73.17))) * 4375.17);
+        let streak = 1.0 - smoothstep(0.0, 0.075, abs(fract(column) - (0.1 + seed * 0.8)));
+        let tail = smoothstep(0.68 + .18 * phase, 0.97, fract(fall)) * (1.0 - smoothstep(0.97, 1.0, fract(fall)));
+        hdr += vec3<f32>(0.38, 0.49, 0.58) * rain * streak * tail * (0.06 + 0.29 * frame.ui_fx.y);
+    }
     let exposed = hdr * max(frame.clip_center.w, 0.1);
     var mapped: vec3<f32>;
     if (frame.ocean_flags.w > 0.5) {

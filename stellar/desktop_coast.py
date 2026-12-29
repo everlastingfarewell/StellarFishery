@@ -15,6 +15,15 @@ CABIN_SCALE = (1.38, 1.0, 1.30)
 PIER_START = -9.5
 PIER_LENGTH = 33.8
 PIER_DECK = 1.74
+PIER_LANDING = -18.5
+LANDING_HEIGHT = .87
+PIER_GRADE = (PIER_DECK - LANDING_HEIGHT) / (PIER_START - PIER_LANDING)
+
+
+def pier_height(x):
+    return LANDING_HEIGHT + PIER_GRADE * min(PIER_START - PIER_LANDING, max(0., x - PIER_LANDING))
+
+
 PIER_POSTS = tuple(PIER_START + 0.48 + i * 1.93 for i in range(18))
 
 
@@ -26,11 +35,26 @@ def lod_for_distance(maximum, distance):
 DAY_SECONDS = 24 * 60
 # A mean semidiurnal interval of 12 h 25 min, at 60x game time.
 TIDE_SECONDS = 12 * 60 + 25
+TIDE_AMPLITUDE = .28
+DEFAULT_WIND = 4.2
+MAX_WIND = 10 * DEFAULT_WIND
+
+
+def wave_limit(speed):
+    # Shared CPU/GPU bound on shallow-water displacement, including contact waves.
+    return .24 + .09 * speed / DEFAULT_WIND
+
+
+# Keep the highest point of each rooted specimen below the deepest possible trough.
+SUBMERGED_TOP = -TIDE_AMPLITUDE - wave_limit(MAX_WIND) - .08
+# Vertical extents include slope alignment, motion and the densest LOD.
+SHALLOW_HEIGHT = {"eelgrass": .94, "kelp": 2.36, "anemone": .55, "flatfish": .28, "crab": .37}
+CORAL_HEIGHT = (1.26, .66, 1.01, .97)
 CHUNK_COUNT = 2 * COAST_LIMIT // CHUNK
 
 
 def tide_height(seconds):
-    return 0.28 * math.sin(math.tau * (seconds % TIDE_SECONDS) / TIDE_SECONDS)
+    return TIDE_AMPLITUDE * math.sin(math.tau * (seconds % TIDE_SECONDS) / TIDE_SECONDS)
 
 
 def coastal_chunk(z):
@@ -59,7 +83,7 @@ class MarineChunk:
             dt += .35 * self.pending
         self.pending = 0.0
         self.motion_time += dt
-        self.rise += (2.2 * (1.0 - daylight) - self.rise) * (1.0 - math.exp(-dt * .35))
+        self.rise += (5.5 * (1.0 - daylight) - self.rise) * (1.0 - math.exp(-dt * .35))
         return dt
 
 
@@ -76,6 +100,10 @@ class CoastClock:
     @property
     def hour(self):
         return (self.start_hour + 24 * self.elapsed / DAY_SECONDS) % 24
+
+    def set_minute(self, minute):
+        # Scrub within the same calendar day. Keep the 745 s tide continuous across midnight.
+        self.elapsed += (minute / 60 - self.hour) * DAY_SECONDS / 24
 
     @property
     def light_rgb(self):
@@ -110,15 +138,19 @@ class CoastClock:
         phase = (self.hour - (18 if self.moon else 6)) * math.pi / 12
         elevation = max(0., math.sin(phase))
         light.sun_direction = (math.cos(phase), .94 * elevation, -math.sqrt(1 - .94**2) * elevation)
-        peak = .105 if self.moon else 1.22
+        peak = .045 if self.moon else 1.22
         light.sun_intensity = peak * _smoothstep(0, .135, elevation) * (.58 + .42 * elevation)
 
     @property
     def ambient_scale(self):
-        return .20 + .70 * self.daylight
+        return .085 + .815 * self.daylight
+
+    @property
+    def minute_of_day(self):
+        return int(self.hour * 60 + 1e-8) % 1440
 
     def label(self):
-        minutes = int(self.hour * 60)
+        minutes = self.minute_of_day
         return f"{minutes//60:02d}:{minutes%60:02d} {'月光' if self.moon else '日照'}"
 
 
@@ -135,6 +167,13 @@ def coastal_sites(shore_x, bottom):
         # and coves do not fold the deep habitat bands back over the shelf.
         turn = 1.0 / (1.0 + abs(offset) / 17.0)
         return shore_x(z) + offset / norm, z - offset * slope / norm * turn
+
+    def submerged_site(x, z, height):
+        # Move offshore along the same cross-section instead of sinking roots into sand.
+        # Beyond 10 m the shelf descends at least .165 m per metre.
+        depth = height - SUBMERGED_TOP
+        distance = 10. + (depth - .55) / .165
+        return max(x, shore_x(z) + distance)
 
     for chunk in range(-COAST_LIMIT // CHUNK, COAST_LIMIT // CHUNK):
         rng = random.Random(7213 + chunk * 809)
@@ -156,7 +195,9 @@ def coastal_sites(shore_x, bottom):
         for i in range(9):
             x, z = site(rng.uniform(12, 41))
             if bottom(x, z) < -0.8 and (abs(z + 12.0) > 3.5 or x > 26):
-                corals.append((x, z, i % 4, rng.uniform(0.64, 1.18), rng.uniform(0, 360), palette[i % len(palette)]))
+                scale = rng.uniform(0.64, 1.18)
+                x = submerged_site(x, z, CORAL_HEIGHT[i % 4] * scale)
+                corals.append((x, z, i % 4, scale, rng.uniform(0, 360), palette[i % len(palette)]))
 
         bands = (
             (-8.5, 5.5, 2, ("barnacles", "mussels", "crab", "starfish", "seaweed", "horseshoe", "mudskipper")),
@@ -177,18 +218,19 @@ def coastal_sites(shore_x, bottom):
                     elif kind in ("angler", "dragonfish", "squid"):
                         lift = rng.uniform(0.8, 2.1)
                         if kind == "squid":
-                            # Make room for the mantle and the 20 cm swimming bob,
-                            # even at low tide. Preserve alongshore placement and RNG.
-                            if ground > -2.0:
-                                coast = shore_x(z)
-                                x = coast + 20.0 + .35 * (x - coast)
-                                ground = float(bottom(x, z))
-                            y = min(ground + lift, -1.1)
+                            # Allow the mantle to drift .52 m shoreward and bob .20 m.
+                            x = submerged_site(x, z, 1.55)
+                            ground = float(bottom(x, z))
+                            y = min(ground + lift, SUBMERGED_TOP - .38)
                         else:
                             y = ground + lift
                     else:
                         y = ground
-                    habitats.append((kind, x, y, z, rng.uniform(0.78, 1.28), rng.uniform(0, 360)))
+                    scale = rng.uniform(.78, 1.28)
+                    if lo > 0 and kind in SHALLOW_HEIGHT:
+                        x = submerged_site(x, z, SHALLOW_HEIGHT[kind] * scale)
+                        y = float(bottom(x, z))
+                    habitats.append((kind, x, y, z, scale, rng.uniform(0, 360)))
         x, z = site(rng.uniform(-4.5, -2.0))
         if abs(z + 12.0) > 3.4:
             habitats.append(("tide_pool", x, float(bottom(x, z)), z, rng.uniform(.80, 1.15), rng.uniform(0, 360)))

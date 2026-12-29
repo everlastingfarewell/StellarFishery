@@ -87,7 +87,7 @@ class MeshVolume:
             if self.sway:
                 # Match apply_wind_sway in desktop_world.wgsl for static foliage.
                 x, y, z = triangles.transpose(2, 0, 1)
-                amp = self.sway * np.clip((y - 1.2) * 0.14, 0.18, 1.15) * (0.028 + 0.024 * wind)
+                amp = self.sway * np.clip((y - 1.2) * 0.14, 0.18, 1.15) * (0.052 * wind)
                 gust = np.sin(time * 1.15 + x * 0.22 + z * 0.18)
                 triangles = triangles + np.stack((gust * amp, -np.abs(gust) * amp * 0.08,
                                                    np.cos(time * 0.92 + x * 0.25) * amp * 0.55), axis=-1)

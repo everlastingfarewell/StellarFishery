@@ -26,6 +26,7 @@ fn cloud_noise(uv: vec2<f32>) -> f32 {
 
 fn physical_sky_color(rd: vec3<f32>) -> vec3<f32> {
     let light = normalize(frame.sun_dir_int.xyz);
+    let cloud_cover = smoothstep(0.8, 4.0, frame.weather.z);
     let day = frame.ui_fx.y;
     let moon = frame.ui_fx.z;
     let tint = frame.celestial.rgb;
@@ -48,10 +49,10 @@ fn physical_sky_color(rd: vec3<f32>) -> vec3<f32> {
     col += tint * visibility * (mix(1.0, 0.14, moon) * halo + mix(5.2, 1.95, moon) * disc);
 
     if (rd.y > 0.025) {
-        let cu = rd.xz / (rd.y + 0.14) * 1.05 + vec2<f32>(frame.eye_time.w * 0.012, frame.eye_time.w * 0.004);
+        let cu = rd.xz / (rd.y + 0.14) * 1.05 + vec2<f32>(frame.weather.y * 0.012, frame.weather.y * 0.004);
         let n1 = cloud_noise(cu * 1.6);
         let n2 = cloud_noise(cu * 3.2 + vec2<f32>(4.2, 1.9));
-        let density = smoothstep(0.48, 0.78, n1 * 0.68 + n2 * 0.32) * smoothstep(0.025, 0.18, rd.y);
+        let density = smoothstep(0.48 - cloud_cover * 0.3, 0.78 - cloud_cover * 0.28, n1 * 0.68 + n2 * 0.32) * smoothstep(0.025, 0.18, rd.y);
         let shade = mix(vec3<f32>(0.009, 0.018, 0.042),
             mix(vec3<f32>(0.42, 0.54, 0.68), vec3<f32>(0.32, 0.18, 0.24), twilight), day);
         let cloud_light = tint * frame.sun_dir_int.w * (0.48 + 0.42 * pow(sdot, 6.0));
@@ -59,7 +60,18 @@ fn physical_sky_color(rd: vec3<f32>) -> vec3<f32> {
     }
     if (rd.y < 0.0) {
         let haze = mix(vec3<f32>(0.04, 0.14, 0.22), vec3<f32>(0.18, 0.12, 0.14), twilight);
-        col = mix(horizon * 0.75, haze * mix(0.08, 1.0, day), smoothstep(0.0, 0.35, -rd.y));
+        col = mix(col, haze * mix(0.08, 1.0, day), smoothstep(0.0, 0.35, -rd.y));
     }
-    return col;
+    let overcast = mix(vec3<f32>(0.012, 0.020, 0.036), vec3<f32>(0.26, 0.33, 0.39), day);
+    return mix(0.36, 1.0, day) * mix(col, overcast * (0.84 + 0.4 * col.b), cloud_cover * 0.86);
+}
+
+// Match distant geometry, the underside of the surface and rays missing both.
+fn underwater_haze(ray: vec3<f32>) -> vec3<f32> {
+    let sun = normalize(frame.sun_dir_int.xyz);
+    let shaft = pow(max(dot(ray, sun), 0.0), 4.0) * 0.12 * frame.sun_dir_int.w;
+    let depth = max(frame.celestial.w - frame.eye_time.y - 3.0, 0.0);
+    let light = mix(0.035, 1.0, frame.ui_fx.y) * exp(-depth * 0.062);
+    return (vec3<f32>(0.016, 0.135, 0.175) + vec3<f32>(0.06, 0.22, 0.24) * shaft)
+         * (0.52 + 0.48 * clamp(sun.y, 0.1, 1.0)) * light;
 }

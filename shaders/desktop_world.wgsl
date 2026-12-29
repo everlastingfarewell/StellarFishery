@@ -32,6 +32,7 @@ struct FrameUniforms {
     bath_meta: vec4<f32>,         // x = w, y = h, z = swell_amp, w = wind_factor
     clip_center: vec4<f32>,       // x = cx, y = cz, z = csm_split, w = exposure
     ui_fx: vec4<f32>,             // x = backdrop blur, y = daylight, z = moon active
+    weather: vec4<f32>,           // shallow wave limit, cloud time, wind ratio, base reflectance
     celestial: vec4<f32>,         // xyz = linear light RGB, w = mean water level
 };
 
@@ -87,6 +88,29 @@ fn value_noise(p: vec2<f32>) -> f32 {
         mix(hash21(i + vec2<f32>(0.0, 1.0)), hash21(i + vec2<f32>(1.0, 1.0)), u.x),
         u.y,
     );
+}
+
+fn noise_gradient(p: vec2<f32>) -> vec2<f32> {
+    let cell = floor(p);
+    let f = p - cell;
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let du = 30.0 * f * f * (1.0 - f) * (1.0 - f);
+    let a = hash21(cell);
+    let b = hash21(cell + vec2<f32>(1.0, 0.0));
+    let c = hash21(cell + vec2<f32>(0.0, 1.0));
+    let d = hash21(cell + vec2<f32>(1.0, 1.0));
+    return du * vec2<f32>(mix(b - a, d - c, u.y), mix(c - a, d - b, u.x));
+}
+
+fn stone_gradient(p: vec3<f32>, w: vec3<f32>) -> vec3<f32> {
+    let a = noise_gradient(p.yz) * w.x;
+    let b = noise_gradient(p.xz) * w.y;
+    let c = noise_gradient(p.xy) * w.z;
+    return vec3<f32>(b.x + c.x, a.x + c.y, a.y + b.y);
+}
+
+fn resolved(pixel: f32, frequency: f32) -> f32 {
+    return 1.0 - smoothstep(0.18, 0.65, pixel * frequency);
 }
 
 fn fbm2(p: vec2<f32>) -> f32 {
@@ -147,31 +171,6 @@ fn sample_foam_state(xz: vec2<f32>) -> vec4<f32> {
 }
 
 // Shared asymmetric coastal swash bore (matches desktop_water.wgsl & desktop_ocean_sim.wgsl!)
-fn swash_pulse(ph: f32) -> vec2<f32> {
-    let f = fract(ph);
-    if (f < 0.26) {
-        let u = f / 0.26;
-        let h = pow(sin(u * 1.5707963), 1.35);
-        let rush = sin(u * 3.14159265);
-        return vec2<f32>(h, rush);
-    }
-    let u = (f - 0.26) / 0.74;
-    return vec2<f32>(pow(1.0 - u, 1.65), 0.0);
-}
-
-fn eval_swash(xz: vec2<f32>, t: f32) -> vec3<f32> {
-    let bay_bend = xz.y * 0.022 + 0.16 * sin(xz.y * 0.14 + 0.5) + 0.08 * cos(xz.y * 0.31 - 0.4) - xz.x * 0.028;
-    let p1 = swash_pulse(t * 0.165 + bay_bend);
-    let p2 = swash_pulse(t * 0.102 - bay_bend * 0.65 + 0.37);
-    let tide = frame.celestial.w;
-    let lift = tide + 0.02 + p1.x * 0.21 + p2.x * 0.17;
-    let rush = clamp(p1.y * 0.80 + p2.y * 0.65, 0.0, 1.0);
-    let p1_prev = swash_pulse(t * 0.165 - 0.24 + bay_bend).x;
-    let p2_prev = swash_pulse(t * 0.102 - 0.18 - bay_bend * 0.65 + 0.37).x;
-    let wet_env = max(lift + 0.05, tide + 0.22 + max(p1.x, p1_prev * 0.90) * 0.14 + max(p2.x, p2_prev * 0.94) * 0.14);
-    return vec3<f32>(lift, rush, wet_env);
-}
-
 fn safe_normalize3(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     let l2 = dot(v, v);
     if (l2 > 1e-8) {
@@ -256,10 +255,9 @@ fn smooth_caustic_layer(p: vec2<f32>, t: f32, core_w: f32, halo_w: f32) -> vec2<
 
 fn apply_wind_sway(local_pos: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
     let kind = i32(round(obj.flags.z));
-    if (kind == 8 || kind == 9) {
+    if (kind == 8) {
         let phase = obj.flags.w * 0.96 + dot(world_pos.xz, vec2<f32>(0.23, 0.31));
-        let rise = select(0.0, obj.pbr_tex.w, kind == 9);
-        return world_pos + vec3<f32>(sin(phase) * 0.52, rise + sin(phase * 0.83) * 0.20, cos(phase) * 0.32);
+        return world_pos + vec3<f32>(sin(phase) * 0.52, sin(phase * 0.83) * 0.20, cos(phase) * 0.32);
     }
     // Organic species-aware marine motion for fish, stingrays & moon jellyfish (mat_kind == 4)
     if (kind == 4) {
@@ -302,7 +300,7 @@ fn apply_wind_sway(local_pos: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
     // Calm, smooth tropical breeze (world-height weighted so static batched trees sway gently without pixel jitter!)
     let h_weight = clamp((world_pos.y - 1.2) * 0.14, 0.18, 1.15);
     let gust = sin(t * 1.15 + world_pos.x * 0.22 + world_pos.z * 0.18);
-    let amp = obj.flags.w * h_weight * (0.028 + 0.024 * frame.bath_meta.w);
+    let amp = obj.flags.w * h_weight * (0.052 * frame.bath_meta.w);
     return world_pos + vec3<f32>(gust * amp, -abs(gust) * amp * 0.08, cos(t * 0.92 + world_pos.x * 0.25) * amp * 0.55);
 }
 
@@ -368,12 +366,7 @@ fn sky_fs(in: SkyOut) -> GBufferOut {
 
     var col: vec3<f32>;
     if (frame.cam_fwd.w > 0.5) {
-        let depth_t = 1.0 - exp(min(frame.eye_time.y - frame.celestial.w, 0.0) * 0.049);
-        let deep = vec3<f32>(0.012, 0.085, 0.135) * (1.0 - depth_t * 0.65);
-        let up_glow = vec3<f32>(0.06, 0.34, 0.40) * pow(clamp(rd.y * 0.5 + 0.5, 0.0, 1.0), 1.6);
-        let sdot = max(dot(rd, normalize(frame.sun_dir_int.xyz)), 0.0);
-        col = (deep + up_glow + vec3<f32>(0.18, 0.45, 0.48) * pow(sdot, 10.0) * frame.sun_dir_int.w)
-              * (1.0 - depth_t * 0.96) * mix(0.09, 1.0, frame.ui_fx.y);
+        col = underwater_haze(rd);
     } else {
         col = physical_sky_color(rd);
     }
@@ -421,7 +414,7 @@ fn sample_csm_shadow(world_pos: vec3<f32>, normal: vec3<f32>, sun_dir: vec3<f32>
     let r_off = select(0.055, 0.16, is_foliage);
     let s_near = sample_cascade(csm_near_tex, frame.csm_near_vp, world_pos, r_dir, slope_bias, 1.65, pixel_xy, r_off);
     let s_far = sample_cascade(csm_far_tex, frame.csm_far_vp, world_pos, r_dir, slope_bias * 1.45, 2.05, pixel_xy, r_off * 1.3);
-    if (frame.screen_flags.z < 0.5) {
+    if (frame.screen_flags.z <= 0.0) {
         return 1.0;
     }
     let split = frame.clip_center.z;
@@ -504,69 +497,59 @@ struct SurfProps {
 };
 
 // Gently sloped soft pillowed dry-beach hollows (smooth powdery sand, NEVER pitted concrete!)
-fn sand_crater_field(p: vec2<f32>) -> vec2<f32> {
-    let n = floor(p);
-    let f = fract(p);
-    var md = 8.0;
-    var best_seed = 0.5;
-    for (var j = -1; j <= 1; j = j + 1) {
-        for (var i = -1; i <= 1; i = i + 1) {
-            let g = vec2<f32>(f32(i), f32(j));
-            let h1 = hash21(n + g);
-            let h2 = hash21(n + g + vec2<f32>(17.3, 43.9));
-            let r = g + vec2<f32>(h1, h2) - f;
-            let d2 = dot(r, r);
-            if (d2 < md) {
-                md = d2;
-                best_seed = hash21(n + g + vec2<f32>(61.7, 13.2));
-            }
+fn sand_crater_field(p: vec2<f32>) -> vec3<f32> {
+    // Sum compact smooth hollows. Each contribution and its slope vanish
+    // before the contributing cell leaves the 3x3 neighbourhood.
+    let cell = floor(p);
+    var field = vec3<f32>(0.0);
+    for (var j = -1; j <= 1; j++) {
+        for (var i = -1; i <= 1; i++) {
+            let key = cell + vec2<f32>(f32(i), f32(j));
+            let delta = p - key - vec2<f32>(hash21(key), hash21(key + vec2<f32>(17.3, 43.9)));
+            let d2 = dot(delta, delta);
+            let mask = smoothstep(.38, .78, hash21(key + vec2<f32>(61.7, 13.2)));
+            let q = max(0.0, 1.0 - 1.65 * d2);
+            let bowl = exp(-7.0 * d2) * mask;
+            let slope = delta * bowl * q*q * (7.0*q + 4.95);
+            field += vec3<f32>(slope, bowl * q*q*q);
         }
     }
-    let d = sqrt(md);
-    let c_mask = smoothstep(0.38, 0.78, best_seed);
-    // Broad silky Gaussian pillow hollow + ultra-soft displaced sand drift shoulder
-    let bowl = -exp(-(d * d) / 0.11) * 0.58;
-    let rim = exp(-pow((d - 0.48) / 0.18, 2.0)) * 0.16;
-    let h = (bowl + rim) * c_mask;
-    let ao = 1.0 - exp(-(d * d) / 0.10) * 0.16 * c_mask;
-    return vec2<f32>(h, ao);
+    return field;
 }
 
-// Fluid wave-swept braided underwater seabed sand ripples (Y-junction tuning-fork interweaving!)
-// Completely distinct from dry beach hollows: water smoothly sweeps and lifts undulating sand waves!
-fn seabed_ripple_height(xz: vec2<f32>) -> f32 {
-    // Organic shore-aligned curved bay contour phase
-    let shore_x = -2.2 + 2.85 * sin(xz.y * 0.055 + 0.65) + 1.35 * sin(xz.y * 0.145 - 0.85);
-    let d_shore = xz.x - shore_x;
-    // Fluid turbulence warp causes sand ridges to weave, fork (Y-junctions) & smoothly merge!
-    let w1 = fbm2(xz * 0.24 + vec2<f32>(2.1, 5.4));
-    let w2 = fbm2(xz * 0.52 - vec2<f32>(4.7, 1.8));
-    let braid_mix = smoothstep(0.25, 0.75, w1);
-
-    // Primary smooth asymmetric water-swept sand waves (~0.85m wavelength)
-    let ph1 = d_shore * 7.2 + xz.y * 1.15 + w1 * 6.8 + w2 * 2.2;
-    let r1 = sin(ph1) + 0.24 * sin(2.0 * ph1 - 0.45);
-
-    // Secondary braided cross-current oscillation ripples (~0.42m wavelength, angled ~22 deg)
-    let ph2 = d_shore * 13.8 - xz.y * 4.4 + w2 * 5.6 - w1 * 3.2;
-    let r2 = sin(ph2) + 0.20 * sin(2.0 * ph2 + 0.35);
-
-    // Smooth interweaving blend so ridges naturally bifurcate instead of repeating like wallpaper
-    return r1 * mix(0.048, 0.028, braid_mix) + r2 * mix(0.014, 0.028, braid_mix);
+// Height and analytic derivatives of two crossing, curved ripple trains.
+fn seabed_ripples(xz: vec2<f32>) -> vec3<f32> {
+    let s = xz.y * .055 + .65;
+    let b = xz.y * .145 - .85;
+    let shore = vec3<f32>(xz.x + 2.2 - 2.85*sin(s) - 1.35*sin(b),
+                          1.0, -.15675*cos(s) - .19575*cos(b));
+    let z = vec3<f32>(xz.y, 0.0, 1.0);
+    let a = dot(xz, vec2<f32>(.41, .27));
+    let c = dot(xz, vec2<f32>(-.46, .53));
+    let warp1 = vec3<f32>(sin(a), cos(a) * vec2<f32>(.41, .27));
+    let warp2 = vec3<f32>(sin(c), cos(c) * vec2<f32>(-.46, .53));
+    let p = shore*7.2 + z*1.15 + warp1*1.6 + warp2*.75;
+    let q = shore*13.8 - z*4.4 + warp2*1.2 - warp1*.9;
+    let first = vec3<f32>(sin(p.x) + .24*sin(2.0*p.x-.45), p.yz*(cos(p.x)+.48*cos(2.0*p.x-.45)));
+    let second = vec3<f32>(sin(q.x) + .20*sin(2.0*q.x+.35), q.yz*(cos(q.x)+.40*cos(2.0*q.x+.35)));
+    return first * .038 + second * .020;
 }
 
 fn evaluate_terrain_material(world_pos: vec3<f32>, base_n: vec3<f32>, view_dir: vec3<f32>,
-                             sun_dir: vec3<f32>, dist: f32) -> SurfProps {
+                             sun_dir: vec3<f32>, dist: f32, pixel: f32) -> SurfProps {
     let xz = world_pos.xz;
     let y = world_pos.y;
     let t = frame.eye_time.w;
 
     // 1. 5-Tier Coastal Swash Wetness & Multi-Zone Beach Stratification!
     let foam_s = sample_foam_state(xz);
-    let sw = eval_swash(xz, t);
+    var wet_line = frame.celestial.w;
+    if (abs(y - wet_line) < 1.6) {
+        wet_line = shore_height(xz.y, t, wet_line, frame.weather.z, frame.weather.x);
+    }
     let macro_n = fbm2(xz * 0.085);
     let shore_jitter = (fbm2(xz * 0.34) - 0.5) * 0.08;
-    let wet_edge = sw.z + shore_jitter;
+    let wet_edge = wet_line + shore_jitter;
     let mirror_wet = clamp(max(1.0 - smoothstep(wet_edge - 0.06, wet_edge + 0.10, y), foam_s.y), 0.0, 1.0);
     let damp_band = (1.0 - smoothstep(wet_edge + 0.08, wet_edge + 0.42, y)) * (1.0 - mirror_wet * 0.65);
     let dry_factor = clamp(1.0 - mirror_wet * 0.92 - damp_band * 0.42, 0.0, 1.0);
@@ -578,15 +561,11 @@ fn evaluate_terrain_material(world_pos: vec3<f32>, base_n: vec3<f32>, view_dir: 
     var crater_grad = vec2<f32>(0.0);
     var cavity_ao = 1.0;
     if (dimple_fade > 0.01) {
-        let de = 0.070;
-        let c0 = sand_crater_field(xz * 0.78) * 0.72 + sand_crater_field(xz * 1.95 + vec2<f32>(7.3, 2.9)) * 0.28;
-        let cx = sand_crater_field((xz + vec2<f32>(de, 0.0)) * 0.78) * 0.72
-               + sand_crater_field((xz + vec2<f32>(de, 0.0)) * 1.95 + vec2<f32>(7.3, 2.9)) * 0.28;
-        let cz = sand_crater_field((xz + vec2<f32>(0.0, de)) * 0.78) * 0.72
-               + sand_crater_field((xz + vec2<f32>(0.0, de)) * 1.95 + vec2<f32>(7.3, 2.9)) * 0.28;
-        let soft_k = clamp(0.12 + 0.88 * dry_factor, 0.10, 1.0);
-        crater_grad = vec2<f32>(cx.x - c0.x, cz.x - c0.x) / de * 0.34 * dimple_fade * soft_k;
-        cavity_ao = mix(1.0, clamp(c0.y, 0.74, 1.0), dimple_fade * soft_k);
+        let coarse = sand_crater_field(xz * .78);
+        let fine = sand_crater_field(xz * 1.95 + vec2<f32>(7.3, 2.9));
+        let weight = dimple_fade * (.12 + .88 * dry_factor);
+        crater_grad = (coarse.xy * (.72*.78) + fine.xy * (.28*1.95)) * .26 * weight;
+        cavity_ao = 1.0 - min(.26, (.72*coarse.z + .28*fine.z) * .16 * weight);
     }
 
     // 3. Real-Time Dynamic Player Footprint Craters carved into soft sand!
@@ -617,31 +596,17 @@ fn evaluate_terrain_material(world_pos: vec3<f32>, base_n: vec3<f32>, view_dir: 
     var sb_crest = 0.5;
     let sb_fade = (1.0 - smoothstep(14.0, 48.0, dist)) * sub_t;
     if (sb_fade > 0.01) {
-        let sbe = 0.055;
-        let h0 = seabed_ripple_height(xz);
-        let hx = seabed_ripple_height(xz + vec2<f32>(sbe, 0.0));
-        let hz = seabed_ripple_height(xz + vec2<f32>(0.0, sbe));
-        sb_grad = vec2<f32>(hx - h0, hz - h0) / sbe * 1.38 * sb_fade;
-        sb_crest = clamp(h0 * 9.5 + 0.5, 0.0, 1.0);
+        let ripples = seabed_ripples(xz);
+        let visibility = resolved(pixel, 4.4);
+        sb_grad = ripples.yz * 1.38 * sb_fade * visibility;
+        sb_crest = clamp(ripples.x * 9.5 * visibility + 0.5, 0.0, 1.0);
     }
 
     // 4c. Fine Powdery Coral-Sand Micro-Grain (silky tactile powder underfoot + subtle close underwater grain!)
-    let grain_fade_m = (1.0 - smoothstep(2.2, 11.5, dist)) * (1.0 - sub_t * 0.45);
-    let grain_fade_f = (1.0 - smoothstep(0.9, 5.2, dist)) * (1.0 - sub_t * 0.48);
-    var grain_bump = vec2<f32>(0.0);
-    if (grain_fade_m > 0.01) {
-        let g_eps1 = 0.012;
-        let g0 = value_noise(xz * 90.0);
-        let gx = value_noise((xz + vec2<f32>(g_eps1, 0.0)) * 90.0);
-        let gz = value_noise((xz + vec2<f32>(0.0, g_eps1)) * 90.0);
-        grain_bump = vec2<f32>(gx - g0, gz - g0) * 1.05 * grain_fade_m;
-        if (grain_fade_f > 0.01) {
-            let g_fine0 = value_noise(xz * 215.0 + vec2<f32>(11.3, 5.7));
-            let g_finex = value_noise((xz + vec2<f32>(0.0045, 0.0)) * 215.0 + vec2<f32>(11.3, 5.7));
-            let g_finez = value_noise((xz + vec2<f32>(0.0, 0.0045)) * 215.0 + vec2<f32>(11.3, 5.7));
-            grain_bump += vec2<f32>(g_finex - g_fine0, g_finez - g_fine0) * 0.72 * grain_fade_f;
-        }
-    }
+    let grain_fade_m = resolved(pixel, 90.0) * (1.0 - smoothstep(2.2, 11.5, dist)) * (1.0 - sub_t * 0.45);
+    let grain_fade_f = resolved(pixel, 215.0) * (1.0 - smoothstep(0.9, 5.2, dist)) * (1.0 - sub_t * 0.48);
+    let grain_bump = noise_gradient(xz * 90.0) * 0.36 * grain_fade_m
+                   + noise_gradient(xz * 215.0 + vec2<f32>(11.3, 5.7)) * 0.22 * grain_fade_f;
 
     let wet_smooth = mix(1.0, 0.12, mirror_wet);
     var n = safe_normalize3(base_n + vec3<f32>(
@@ -653,7 +618,7 @@ fn evaluate_terrain_material(world_pos: vec3<f32>, base_n: vec3<f32>, view_dir: 
     // 5. Layered Multi-Zone Tropical Coral Beach & Water-Sorted Seabed Palette!
     let fine_n = value_noise(xz * 9.5);
     let pebble_n = value_noise(xz * 26.0 + vec2<f32>(3.1, 7.4));
-    let grain_speck = hash21(floor(xz * 135.0));
+    let grain_speck = value_noise(xz * 135.0);
 
     // Tier 3: Warm creamy-ivory sunlit powdery coral beach sand (warmer & silkier than stone!)
     let dry_ivory = vec3<f32>(0.93, 0.83, 0.61);
@@ -668,7 +633,7 @@ fn evaluate_terrain_material(world_pos: vec3<f32>, base_n: vec3<f32>, view_dir: 
     sand_col *= mix(vec3<f32>(1.0), grain_tint, grain_fade_m * 0.72 * wet_smooth);
 
     // High-tide shell-grit & broken-coral strandline
-    let strandline = exp(-pow((y - (wet_edge + 0.13)) / 0.085, 2.0));
+    let strandline = exp(-pow(abs(y - (wet_edge + 0.13)) / 0.085, 2.0));
     let shell_fleck = smoothstep(0.80, 0.95, pebble_n) * (0.22 + 0.78 * strandline) * grain_fade_m;
     sand_col = mix(sand_col, vec3<f32>(0.95, 0.90, 0.82), shell_fleck * 0.42);
     let wrack_line = smoothstep(0.68, 0.92, fbm2(xz * 2.2)) * strandline * 0.26;
@@ -716,7 +681,7 @@ fn evaluate_terrain_material(world_pos: vec3<f32>, base_n: vec3<f32>, view_dir: 
 
     // 6. Delicate Sunlit Quartz Sand Sparkle Glints (crisp micro-crystals on warm dry powdery sand)
     var sparkle = 0.0;
-    let sparkle_zone = (1.0 - grass_t) * (1.0 - sub_t) * (1.0 - smoothstep(1.5, 18.0, dist)) * (1.0 - mirror_wet * 0.72);
+    let sparkle_zone = resolved(pixel, 135.0) * (1.0 - grass_t) * (1.0 - sub_t) * (1.0 - smoothstep(1.5, 18.0, dist)) * (1.0 - mirror_wet * 0.72);
     if (sparkle_zone > 0.01) {
         let grid_cell = floor(world_pos * 78.0);
         let rnd = hash33(grid_cell);
@@ -888,7 +853,7 @@ fn eval_crafted_wood(world_pos: vec3<f32>, n_in: vec3<f32>, dist: f32,
 // High-Resolution World-Space Tactile Tropical Tree Bark (Coconut palm, Banyan, Banana)
 // Properly scaled /eps normal gradients -> razor-crisp rough woody fissures & ridges up close!
 fn eval_tropical_bark(world_pos: vec3<f32>, uv: vec2<f32>, n_in: vec3<f32>, dist: f32,
-                      base_in: vec3<f32>, rough_in: f32, bark_style: f32) -> SurfProps {
+                      base_in: vec3<f32>, rough_in: f32, bark_style: f32, pixel: f32) -> SurfProps {
     let fade_m = 1.0 - smoothstep(6.0, 30.0, dist);
     let fade_f = 1.0 - smoothstep(2.5, 14.0, dist);
     let w = triplanar_weights(n_in);
@@ -903,16 +868,16 @@ fn eval_tropical_bark(world_pos: vec3<f32>, uv: vec2<f32>, n_in: vec3<f32>, dist
         let ring_v = fract(uv.y * 1.285 + ring_warp);
         // Razor-crisp narrow dark scar undercut crease + rough flaking pale collar ridge!
         let scar_crease = smoothstep(0.0, 0.048, ring_v) * smoothstep(0.0, 0.040, 1.0 - ring_v);
-        let scar_lip = exp(-pow((ring_v - 0.10) / 0.065, 2.0));
+        let scar_lip = exp(-pow(abs(ring_v - 0.10) / 0.065, 2.0));
 
         // High-frequency crisp vertical dry palm wood fibers, splits & rough bark flakes!
         let fib_u = uv.x * 24.0;
         let fib_v = uv.y * 2.2;
         let splits_raw = fbm2(vec2<f32>(fib_u * 1.6, fib_v * 0.9));
         let deep_split = smoothstep(0.24, 0.62, splits_raw);
-        let fine_strands = value_noise(vec2<f32>(uv.x * 135.0, uv.y * 14.0));
-        let rough_flaking = tri_noise(world_pos, w, 62.0);
-        let micro_grit = tri_noise(world_pos, w, 145.0);
+        let fine_strands = mix(0.5, value_noise(vec2<f32>(uv.x * 135.0, uv.y * 14.0)), resolved(pixel, 135.0));
+        let rough_flaking = mix(0.5, tri_noise(world_pos, w, 62.0), resolved(pixel, 62.0));
+        let micro_grit = mix(0.5, tri_noise(world_pos, w, 145.0), resolved(pixel, 145.0));
 
         // Authentic sun-weathered silvery-tan & raw-umber dry coconut palm bark palette
         let weathered_tan = base_in * vec3<f32>(1.46, 1.40, 1.32);
@@ -925,20 +890,11 @@ fn eval_tropical_bark(world_pos: vec3<f32>, uv: vec2<f32>, n_in: vec3<f32>, dist
         let base_dust = (1.0 - smoothstep(0.5, 2.1, world_pos.y)) * smoothstep(0.35, 0.78, splits_raw);
         col = mix(col, vec3<f32>(0.54, 0.46, 0.33), base_dust * 0.30);
 
-        // Fast crisp fibrous bark normal perturbation (single-octave gradient -> 4x faster on GPU!)
-        if (fade_m > 0.01) {
-            let du = 0.008;
-            let dv = 0.018;
-            let f0 = value_noise(vec2<f32>(uv.x * 46.0, uv.y * 3.8)) * 0.60 + fine_strands * 0.40 * fade_f;
-            let fu = value_noise(vec2<f32>((uv.x + du) * 46.0, uv.y * 3.8)) * 0.60
-                   + value_noise(vec2<f32>((uv.x + du) * 135.0, uv.y * 14.0)) * 0.40 * fade_f;
-            let rv_y = fract((uv.y + dv) * 1.285 + ring_warp);
-            let lip_d = exp(-pow((rv_y - 0.10) / 0.065, 2.0)) - scar_lip;
-            let df_u = (f0 - fu) * 2.2;
-            let tang = safe_normalize3(cross(vec3<f32>(0.0, 1.0, 0.0), n_in), vec3<f32>(1.0, 0.0, 0.0));
-            let grad = clamp(tang * df_u + vec3<f32>(0.0, -lip_d * 0.75, 0.0), vec3<f32>(-0.85), vec3<f32>(0.85));
-            n = safe_normalize3(n + grad * fade_m, n_in);
-        }
+        let tang = safe_normalize3(cross(vec3<f32>(0.0, 1.0, 0.0), n_in), vec3<f32>(1.0, 0.0, 0.0));
+        let fibers = noise_gradient(uv * vec2<f32>(46.0, 3.8)).x * .32 * resolved(pixel, 46.0)
+                   + noise_gradient(uv * vec2<f32>(135.0, 14.0)).x * .16 * resolved(pixel, 135.0);
+        let lip = (ring_v - .10) * scar_lip * 6.0 * resolved(pixel, 38.0);
+        n = safe_normalize3(n - tang * fibers * fade_m + vec3<f32>(0.0, lip, 0.0), n_in);
         rough = mix(0.97, 0.84, scar_lip * 0.5 + deep_split * 0.5);
     } else if (bark_style < 2.5) {
         // High-Res Tropical Banana Pseudostem: overlapping glossy fibrous leaf sheaths + papery dried margins!
@@ -983,7 +939,7 @@ fn eval_tropical_bark(world_pos: vec3<f32>, uv: vec2<f32>, n_in: vec3<f32>, dist
 // High-Resolution 3D Triplanar Coastal Granite / Basalt Rock Evaluator
 // Crisp chipped stone micro-relief + natural weathered basalt strata (fast & zero marbled swirl artifacts!)
 fn eval_hq_rock(world_pos: vec3<f32>, n_in: vec3<f32>, view_dir: vec3<f32>, sun_dir: vec3<f32>,
-                dist: f32, base_in: vec3<f32>, rough_in: f32, metal_in: f32) -> SurfProps {
+                dist: f32, base_in: vec3<f32>, rough_in: f32, metal_in: f32, pixel: f32) -> SurfProps {
     let w = triplanar_weights(n_in);
     let fade_m = 1.0 - smoothstep(10.0, 46.0, dist);
     let fade_f = 1.0 - smoothstep(3.5, 20.0, dist);
@@ -996,9 +952,9 @@ fn eval_hq_rock(world_pos: vec3<f32>, n_in: vec3<f32>, view_dir: vec3<f32>, sun_
     let cleft = smoothstep(0.08, 0.44, abs(tri_noise(world_pos * 1.9 + vec3<f32>(macro_r * 0.7), w, 2.4) - 0.5));
 
     // 2. Crisp high-frequency chipped volcanic stone & natural fine granite grain (16x, 48x, 140x!)
-    let chip = tri_noise(world_pos, w, 16.0);
-    let rough_stone = tri_noise(world_pos + vec3<f32>(11.2, 4.7, 7.9), w, 48.0);
-    let fine_grain = tri_noise(world_pos, w, 140.0);
+    let chip = mix(0.5, tri_noise(world_pos, w, 16.0), resolved(pixel, 16.0));
+    let rough_stone = mix(0.5, tri_noise(world_pos + vec3<f32>(11.2, 4.7, 7.9), w, 48.0), resolved(pixel, 48.0));
+    let fine_grain = mix(0.5, tri_noise(world_pos, w, 140.0), resolved(pixel, 140.0));
 
     // Authentic coastal granite/basalt palette (warm weathered stone shoulders + cool deep slate ledges)
     let mineral_tint = mix(vec3<f32>(0.72, 0.75, 0.79), vec3<f32>(1.10, 1.02, 0.90), strata * 0.48 + macro_r * 0.52);
@@ -1019,23 +975,11 @@ fn eval_hq_rock(world_pos: vec3<f32>, n_in: vec3<f32>, view_dir: vec3<f32>, sun_
     // 3. Fast Multi-Scale Triplanar Chiseled Rock Normal Mapping (3x faster than 4x tri_fbm!)
     var n = n_in;
     if (fade_m > 0.01) {
-        let e1 = 0.012;
-        let h0 = mid_r * 0.36 + chip * 0.34 + rough_stone * 0.20 * fade_f + fine_grain * 0.10 * fade_f;
-        let hx = tri_noise(world_pos + vec3<f32>(e1 + 3.7, -1.9, 5.2), w, 5.2) * 0.36
-               + tri_noise(world_pos + vec3<f32>(e1, 0.0, 0.0), w, 16.0) * 0.34
-               + tri_noise(world_pos + vec3<f32>(e1 + 11.2, 4.7, 7.9), w, 48.0) * 0.20 * fade_f
-               + tri_noise(world_pos + vec3<f32>(e1, 0.0, 0.0), w, 140.0) * 0.10 * fade_f;
-        let hy = tri_noise(world_pos + vec3<f32>(3.7, e1 - 1.9, 5.2), w, 5.2) * 0.36
-               + tri_noise(world_pos + vec3<f32>(0.0, e1, 0.0), w, 16.0) * 0.34
-               + tri_noise(world_pos + vec3<f32>(11.2, e1 + 4.7, 7.9), w, 48.0) * 0.20 * fade_f
-               + tri_noise(world_pos + vec3<f32>(0.0, e1, 0.0), w, 140.0) * 0.10 * fade_f;
-        let hz = tri_noise(world_pos + vec3<f32>(3.7, -1.9, e1 + 5.2), w, 5.2) * 0.36
-               + tri_noise(world_pos + vec3<f32>(0.0, 0.0, e1), w, 16.0) * 0.34
-               + tri_noise(world_pos + vec3<f32>(11.2, 4.7, e1 + 7.9), w, 48.0) * 0.20 * fade_f
-               + tri_noise(world_pos + vec3<f32>(0.0, 0.0, e1), w, 140.0) * 0.10 * fade_f;
-        let strata_dy = cos(strata_ph) * 0.16;
-        let grad = clamp(vec3<f32>(h0 - hx, h0 - hy + strata_dy * 0.04, h0 - hz) * 3.8, vec3<f32>(-1.05), vec3<f32>(1.05));
-        n = safe_normalize3(n + grad * fade_m, n_in);
+        let grad = stone_gradient((world_pos + vec3<f32>(3.7, -1.9, 5.2)) * 5.2, w) * .20 * resolved(pixel, 5.2)
+                 + stone_gradient(world_pos * 16.0, w) * .28 * resolved(pixel, 16.0)
+                 + stone_gradient((world_pos + vec3<f32>(11.2, 4.7, 7.9)) * 48.0, w) * .20 * resolved(pixel, 48.0) * fade_f
+                 + stone_gradient(world_pos * 140.0, w) * .12 * resolved(pixel, 140.0) * fade_f;
+        n = safe_normalize3(n - (grad - n * dot(n, grad)) * fade_m, n_in);
     }
 
     return SurfProps(col, n, metal_in, rough, 0.0, 0.0, 0.0);
@@ -1215,13 +1159,14 @@ fn opaque_fs(in: OpaqueOut, @builtin(front_facing) is_front: bool) -> GBufferOut
     var n = safe_normalize3(in.world_nrm, vec3<f32>(0.0, 1.0, 0.0));
     let mat_kind = i32(round(obj.flags.z));
     let uv_footprint = fwidth(in.uv);
+    let pixel = max(length(dpdx(in.world_pos)), length(dpdy(in.world_pos)));
     if (mat_kind == 5 && !is_front) {
         n = -n;
     }
 
     var surf: SurfProps;
     if (obj.flags.y > 0.5) {
-        surf = evaluate_terrain_material(in.world_pos, n, view_dir, sun_dir, dist);
+        surf = evaluate_terrain_material(in.world_pos, n, view_dir, sun_dir, dist, pixel);
     } else {
         // Convert authored sRGB material color to linear HDR space
         var base = pow(clamp(obj.color_emissive.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
@@ -1236,13 +1181,13 @@ fn opaque_fs(in: OpaqueOut, @builtin(front_facing) is_front: bool) -> GBufferOut
         if (mat_kind >= 8 && mat_kind <= 10) {
             surf = eval_habitat(in.uv, in.world_pos, base, n, view_dir, uv_footprint, obj.color_emissive.w);
         } else if (mat_kind == 2) {
-            surf = eval_hq_rock(in.world_pos, n, view_dir, sun_dir, dist, base, rough, metal);
+            surf = eval_hq_rock(in.world_pos, n, view_dir, sun_dir, dist, base, rough, metal, pixel);
             surf.emissive = obj.color_emissive.w;
         } else if (mat_kind == 3) {
             surf = eval_crafted_wood(in.world_pos, n, dist, base, rough, obj.pbr_tex.w);
             surf.emissive = obj.color_emissive.w;
         } else if (mat_kind == 7) {
-            surf = eval_tropical_bark(in.world_pos, in.uv, n, dist, base, rough, obj.pbr_tex.w);
+            surf = eval_tropical_bark(in.world_pos, in.uv, n, dist, base, rough, obj.pbr_tex.w, pixel);
             surf.emissive = obj.color_emissive.w;
         } else if (mat_kind == 1) {
             surf = eval_3d_botanical_leaf(in.world_pos, in.uv, n, is_front, dist, base, rough, obj.pbr_tex.z);
@@ -1478,7 +1423,7 @@ fn opaque_fs(in: OpaqueOut, @builtin(front_facing) is_front: bool) -> GBufferOut
     let ndv = max(dot(N, view_dir), 0.001);
     let ndl = max(dot(N, sun_dir), 0.0);
     let is_foliage = (mat_kind == 1);
-    let raw_shadow = sample_csm_shadow(in.world_pos, N, sun_dir, in.view_z, in.clip.xy, is_foliage);
+    let raw_shadow = mix(1.0, sample_csm_shadow(in.world_pos, N, sun_dir, in.view_z, in.clip.xy, is_foliage), frame.screen_flags.z);
     // Soft shadow floor on translucent sunlit foliage prevents harsh dark self-shadow banding!
     let shadow = select(raw_shadow, mix(0.48, 1.0, raw_shadow), is_foliage);
 
@@ -1546,7 +1491,7 @@ fn opaque_fs(in: OpaqueOut, @builtin(front_facing) is_front: bool) -> GBufferOut
     let refl_dir = reflect(-view_dir, N);
     let env_refl = physical_sky_color(refl_dir);
     let F_env = F0 + (max(vec3<f32>(1.0 - surf.roughness), F0) - F0) * pow(clamp(1.0 - ndv, 0.0001, 1.0), 5.0);
-    let amb_scale = max(frame.lamp_col_amb.w, 0.04);
+    let amb_scale = max(frame.lamp_col_amb.w, 0.01);
     let env_scale = select(mix(0.52, 0.05, surf.soft_sand), 0.14, is_foliage);
     let ibl = (1.0 - surf.metallic) * surf.albedo * hemi * amb_scale * 1.15
             + env_refl * F_env * (1.0 - surf.roughness * 0.78) * env_scale;
@@ -1575,11 +1520,7 @@ fn opaque_fs(in: OpaqueOut, @builtin(front_facing) is_front: bool) -> GBufferOut
                            * max(0.18, dot(N, view_dir)) / (1.0 + dist * dist * 0.06);
             color += surf.albedo * vec3<f32>(0.56, 0.83, 0.94) * diver_lamp * 2.1;
             let trans = exp(-vec3<f32>(0.26, 0.088, 0.050) * dist);
-            let shaft = pow(max(dot(-view_dir, sun_dir), 0.0), 4.0) * 0.12 * frame.sun_dir_int.w;
-            let uw_fog = (vec3<f32>(0.016, 0.135, 0.175) + vec3<f32>(0.06, 0.22, 0.24) * shaft)
-                       * (0.52 + 0.48 * clamp(sun_dir.y, 0.1, 1.0));
-            let fog_light = mix(0.09, 1.0, frame.ui_fx.y) * exp(-max(frame.celestial.w - frame.eye_time.y - 3.0, 0.0) * 0.062);
-            color = mix(uw_fog * fog_light, color, trans);
+            color = mix(underwater_haze(-view_dir), color, trans);
         }
     }
 

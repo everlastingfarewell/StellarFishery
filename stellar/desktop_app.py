@@ -25,9 +25,9 @@ from PIL import Image, ImageDraw
 import wgpu
 
 from . import overlay
+from .desktop_hud import Instruments
 from .app import App
 from .desktop_renderer import (
-    SEA_PRESETS,
     DesktopHighPrecisionRenderer,
     coastal_height,
     tropical_shore_x,
@@ -72,6 +72,7 @@ class _DesktopController:
         self.mouse_buttons = set()
         self.last_mouse = None
         self.show_stats = False
+        self.panel = Instruments(self)
         self.help_open = False
         self.vel_y = 0.0
         self.grounded = True
@@ -91,11 +92,13 @@ class _DesktopController:
 
     def clear_inputs(self):
         """Release all tracked keys/mouse buttons (e.g. on Hyprland focus loss)."""
+        self.panel.drag = None
         self.keys.clear()
         self.mouse_buttons.clear()
         self.last_mouse = None
 
     def toggle_help(self):
+        self.panel.open(0)
         self.help_open = not self.help_open
         if self.help_open:
             self.keys.clear()
@@ -126,8 +129,11 @@ class _DesktopController:
             self.notify("水面对比: 关闭雅可比/岸线泡沫")
 
     def teleport_next(self):
+        self.teleport_to((self.teleport_idx + 1) % (5 if self.app.game.expanded_coast else 3))
+
+    def teleport_to(self, destination):
         cam = self.app.ocean.camera
-        self.teleport_idx = (self.teleport_idx + 1) % (5 if self.app.game.expanded_coast else 3)
+        self.teleport_idx = destination
         self.vel_y = 0.0
         if self.teleport_idx == 0:
             cam.x, cam.z, cam.yaw, cam.pitch = PIER_START + 4.6, -12.0, 1.30, -0.10
@@ -208,9 +214,11 @@ class _DesktopController:
         self.notify("第三人称人物视角" if self.app.ocean.third_person else "第一人称人物视角")
 
     def select_weapon(self, wid: str):
+        if not self.app.game.equipment_enabled:
+            return
         now = time.monotonic()
         self.app._now = now
-        if wid == "rod" or wid in self.app.game.unlocked:
+        if wid in self.app.game.unlocked:
             self.app.game.weapon = wid
             if wid != "rod":
                 self.app.game.last_gun = wid
@@ -242,8 +250,15 @@ class _DesktopController:
                 self.help_open = False
             return
 
-        # Showcase hotkeys work anytime (one-shot)
-        showcase_key = f"f{k}" if not is_ctrl and k in "23456789" and len(k) == 1 else k
+        if not is_ctrl and not self.app.has_overlay() and len(k) == 1 and k in "123456789":
+            if not is_repeat:
+                self.panel.open(0 if self.panel.page == int(k) else int(k))
+            return
+        if self.panel.page and k in ("escape", "backspace", "m", "enter"):
+            self.panel.open(0)
+            if k in ("escape", "backspace"):
+                return
+        showcase_key = k
         if not is_repeat:
             if showcase_key == "f2":
                 name = self.ren.cycle_sea_preset()
@@ -310,16 +325,10 @@ class _DesktopController:
             self.app.handle_action("a", self.app._now)
         elif k in ("v", "tab"):
             self.toggle_third_person()
-        elif k == "f":
+        elif k == "f" and self.app.game.equipment_enabled:
             self.app.interact_or_switch()
-        elif is_ctrl and k == "1":
-            self.select_weapon("rod")
-        elif is_ctrl and k == "2":
-            self.select_weapon("harpoon")
-        elif is_ctrl and k == "3":
-            self.select_weapon("scatter")
-        elif is_ctrl and k == "4":
-            self.select_weapon("shock")
+        elif is_ctrl and k in ("1", "2", "3", "4") and self.app.game.equipment_enabled:
+            self.select_weapon(("rod", "harpoon", "scatter", "shock")[int(k)-1])
         elif k == "k":
             self.drop_splash_ahead()
         elif k == "escape":
@@ -333,6 +342,11 @@ class _DesktopController:
         """button: 1=left, 2=right, 3=middle."""
         self.app._now = time.monotonic()
         self.last_mouse = (x, y)
+        if not pressed and button == 1:
+            self.panel.drag = None
+        if pressed and self.panel.page and not self.app.has_overlay():
+            if button == 1 and self.panel.press(x, y):
+                return
         if self.help_open:
             if not pressed:
                 self.mouse_buttons.discard(button)
@@ -341,7 +355,7 @@ class _DesktopController:
             self.mouse_buttons.add(button)
             if not self.app.has_overlay() and self.app.placing is None:
                 if button == 1:
-                    if self.app.game.enabled and self.app.game.fishing.state != "qte":
+                    if self.app.game.equipment_enabled and self.app.game.enabled and self.app.game.fishing.state != "qte":
                         self.app.game.primary_action(
                             self.app.ocean.camera, self.ren.sim_time, self.app._now, aim_offset=0.0
                         )
@@ -351,6 +365,10 @@ class _DesktopController:
             self.mouse_buttons.discard(button)
 
     def on_mouse_move(self, x: float, y: float):
+        if self.panel.drag is not None:
+            self.panel.move(x)
+            self.last_mouse = (x, y)
+            return
         if self.last_mouse is not None and (2 in self.mouse_buttons) and not self.app.has_overlay() and not self.help_open:
             dx = x - self.last_mouse[0]
             dy = y - self.last_mouse[1]
@@ -362,6 +380,8 @@ class _DesktopController:
     def on_scroll(self, dy: float):
         if not self.app.has_overlay() and not self.help_open and abs(dy) > 1e-4:
             step = 1.0 if dy > 0 else -1.0
+            if self.panel.page and self.last_mouse and self.panel.scroll(*self.last_mouse, int(step)):
+                return
             self.app.adjust_zoom(step)
 
     # -- Per-Frame Simulation & HUD Preparation --
@@ -370,7 +390,7 @@ class _DesktopController:
         elapsed = max(0.0, now - self.prev_t)
         dt = min(max(elapsed, 1e-4), .05)
         # The day keeps real time even when the physics step has to be capped.
-        self.app.game.clock.elapsed += elapsed
+        self.app.game.clock.elapsed += elapsed * self.panel.rate
         self.app.game.clock.illuminate(self.app.scene.light)
         level = self.app.game.sea_level
         self.prev_t = now
@@ -441,8 +461,8 @@ class _DesktopController:
                     if water_depth_now >= 0.65 and old_y <= level + 0.82:
                         self.in_water = True
                         self.grounded = False
+                        self.ren.plunge(old_x, old_z, -self.vel_y)
                         self.vel_y = max(-2.2, self.vel_y * 0.25)
-                        self.ren.add_contact(old_x, old_z, 0.72, (0.0, -14.0, 0.0))
                         self.app.game._spawn_splash(old_x, level + 0.08, old_z, count=14, color=(0.88, 0.96, 1.0))
 
                 if self.in_water:
@@ -536,6 +556,11 @@ class _DesktopController:
                     # Ceiling bump check while jumping
                     if ny < prop_y - 1e-3 and self.vel_y > 0.0:
                         self.vel_y = 0.0
+                    # Detect first foot contact, including a landing in ankle-deep water.
+                    entered = old_y > level + 1.55 >= ny and sup_y < level and self.vel_y < -1.
+                    if entered:
+                        self.ren.plunge(nx, nz, -self.vel_y)
+                        self.app.game._spawn_splash(nx, level + .08, nz, count=18, color=(.88, .96, 1.))
                     if grounded:
                         self.vel_y = 0.0
 
@@ -549,8 +574,6 @@ class _DesktopController:
                         self.grounded = False
                         cam.height = min(cam.height, level + 0.56)
                         self.vel_y = max(-2.5, self.vel_y * 0.25)
-                        self.ren.add_contact(nx, nz, 0.72, (0.0, -14.0, 0.0))
-                        self.app.game._spawn_splash(nx, level + 0.08, nz, count=14, color=(0.88, 0.96, 1.0))
 
                     # Stamp physical footprints into soft beach sand while walking on sand!
                     if grounded and not self.in_water and level - 0.10 <= g_new <= 2.40 and abs(sup_y - g_new) < 0.14:
@@ -580,6 +603,7 @@ class _DesktopController:
 
         # Advance 3D fish, projectiles, ripples, splashes & fishing state machine!
         if self.app.game.enabled:
+            self.app.game.wave_depth = getattr(self.ren, "wave_depth", self.app.game.wave_depth)
             self.app.game.step(dt, self.ren.sim_time, mono, player_cam=cam, cam_state=self.app.cam_state)
 
         # Surface contextual banner or station interact prompt (rewriting handheld labels for desktop)
@@ -589,7 +613,7 @@ class _DesktopController:
             elif self.app.game.banner_text and mono <= self.app.game.banner_until:
                 msg = self.app.game.banner_text.replace("按 B", "左键").replace("按 X", "按 F")
                 self.app.menu.note(msg, mono)
-            elif not self.app.menu.message and self.app.game.enabled:
+            elif not self.app.menu.message and self.app.game.equipment_enabled:
                 _, prompt = self.app.game.nearby_station(cam)
                 if prompt:
                     self.app.menu.note(prompt.replace("按 X", "按 F"), mono)
@@ -604,7 +628,7 @@ class _DesktopController:
 
     def _update_hud_texture(self):
         w, h = self.ren.width, self.ren.height
-        sea_name = SEA_PRESETS[self.ren.sea_preset_idx]["name"]
+        sea_name = f"{self.ren.weather} {self.ren.wind_speed:.1f} m/s"
         time_name = self.app.game.clock.label()
         rec_tag = " [REC]" if self.app.recorder.recording else (" [PLAY]" if self.app.recorder.playing else "")
 
@@ -629,7 +653,8 @@ class _DesktopController:
         hud_top = f"{self.fps_ema:4.0f} fps{rec_tag} · {time_name} · {sea_name}" if self.show_stats else ""
         game_hud = self.app.game_hud_text()
         show_xhair = (
-            (not self.app.has_overlay())
+            self.app.game.equipment_enabled
+            and not self.app.has_overlay()
             and (self.app.placing is None)
             and (not self.app.ocean.third_person)
             and (self.app.game.fishing.state != "qte")
@@ -647,22 +672,26 @@ class _DesktopController:
             round(self.app.game.fishing.progress, 2),
             round(self.app.game.fishing.hand_pull, 1),
             self.app.game.fishing.fish_thrashing,
-            modal_key,
+            modal_key, self.panel.page, self.panel.drag, self.panel.controls(),
+            (time_name, sea_name) if self.panel.page else None,
+            round(self.app.game.sea_level, 2) if self.panel.page == 1 else None,
         )
         if hud_key == self.ren._hud_key:
             return
 
         layer = overlay.draw(
-            self.app.menu, w, h, hud_top, game_hud=game_hud, crosshair=show_xhair
+            self.app.menu, w, h, "", crosshair=show_xhair
         ).copy()
+        if not self.app.has_overlay():
+            self.panel.draw(layer, game_hud, hud_top)
 
         # Composite fishing QTE tension bar (with PC key prompts!)
         if self.app.game.enabled and self.app.game.fishing.state == "qte" and not self.app.has_overlay():
             sp_name = SPECIES_INFO[self.app.game.fishing.hooked_species]["name"]
             qte_img = overlay.draw_fishing_qte(self.app.game.fishing, sp_name, w, h, desktop=True)
             layer = Image.alpha_composite(layer, qte_img)
-        elif not self.app.has_overlay() and not self.app.menu.message:
-            _draw_desktop_corner_hint(layer, "M 菜单  ·  Esc 操作说明")
+        elif not self.panel.page and not self.app.has_overlay() and not self.app.menu.message:
+            _draw_desktop_corner_hint(layer, "1–9 面板  ·  M 菜单  ·  Esc 操作说明")
 
         # Composite active modal dialogs (rename keyboard, numeric keypad, color/NURBS choice, OBJ browser)
         if self.app.keyboard.active:
@@ -815,8 +844,9 @@ def _glfw_key_to_name(glfw_mod, key: int) -> str:
     return table.get(key, "")
 
 
-def _init_app_state(width: int, height: int, shots_dir: Path) -> App:
-    game = FisheryGame(coastal_height)
+def _init_app_state(width: int, height: int, shots_dir: Path, *, equipment_enabled=False) -> App:
+    # Temporarily park all gear and trading on desktop, keeping ecology and contact physics live.
+    game = FisheryGame(coastal_height, equipment_enabled=equipment_enabled)
     game.rocks, game.forest, game.corals, game.habitats = coastal_sites(tropical_shore_x, coastal_height)
     game.populate_coast(tropical_shore_x)
     app = App(width=width, height=height, app_dir=shots_dir, game=game)
@@ -869,10 +899,13 @@ def _run_glfw_gl_loop(args, shots_dir: Path):
         mb = bmap.get(btn)
         if mb is not None:
             cx, cy = glfw.get_cursor_pos(win)
-            ctrl.on_mouse_button(mb, action == glfw.PRESS, cx, cy)
+            width, height = glfw.get_window_size(win)
+            ctrl.on_mouse_button(mb, action == glfw.PRESS,
+                                 cx * ren.width / max(width, 1), cy * ren.height / max(height, 1))
 
     def _on_cursor(_w, x, y):
-        ctrl.on_mouse_move(x, y)
+        width, height = glfw.get_window_size(win)
+        ctrl.on_mouse_move(x * ren.width / max(width, 1), y * ren.height / max(height, 1))
 
     def _on_scroll(_w, _dx, dy):
         ctrl.on_scroll(dy)
@@ -980,6 +1013,10 @@ def _run_native_wgpu_loop(args, shots_dir: Path):
     @canvas.add_event_handler("key_down", "key_up", "pointer_down", "pointer_up", "pointer_move", "wheel", "resize")
     def on_event(ev):
         et = ev["event_type"]
+        if et.startswith("pointer"):
+            lw, lh = canvas.get_logical_size()
+            x = ev["x"] * ren.width / max(1, lw)
+            y = ev["y"] * ren.height / max(1, lh)
         if et == "resize":
             pw, ph = canvas.get_physical_size()
             if pw >= 160 and ph >= 120:
@@ -988,11 +1025,11 @@ def _run_native_wgpu_loop(args, shots_dir: Path):
         elif et == "wheel":
             ctrl.on_scroll(-float(ev.get("dy", 0.0)))
         elif et == "pointer_down":
-            ctrl.on_mouse_button(int(ev.get("button", 0)), True, float(ev.get("x", 0)), float(ev.get("y", 0)))
+            ctrl.on_mouse_button(int(ev.get("button", 0)), True, x, y)
         elif et == "pointer_up":
-            ctrl.on_mouse_button(int(ev.get("button", 0)), False, float(ev.get("x", 0)), float(ev.get("y", 0)))
+            ctrl.on_mouse_button(int(ev.get("button", 0)), False, x, y)
         elif et == "pointer_move":
-            ctrl.on_mouse_move(float(ev.get("x", 0)), float(ev.get("y", 0)))
+            ctrl.on_mouse_move(x, y)
         elif et == "key_down":
             mods = ev.get("modifiers", ())
             ctrl.on_key(ev.get("key", ""), True, ctrl_held=("Control" in mods))

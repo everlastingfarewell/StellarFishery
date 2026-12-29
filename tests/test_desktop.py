@@ -371,7 +371,7 @@ class TestDesktopMathAndRenderer(unittest.TestCase):
         from stellar.desktop_app import _init_app_state
         from stellar.game import Ripple
 
-        app = _init_app_state(320, 180, Path("."))
+        app = _init_app_state(320, 180, Path("."), equipment_enabled=True)
         cam, game = app.ocean.camera, app.game
         ren = DesktopHighPrecisionRenderer(320, 180)
 
@@ -424,7 +424,7 @@ class TestDesktopMathAndRenderer(unittest.TestCase):
         from stellar.desktop_app import _DesktopController, _init_app_state
 
         with tempfile.TemporaryDirectory() as tmp:
-            app = _init_app_state(320, 180, Path(tmp))
+            app = _init_app_state(320, 180, Path(tmp), equipment_enabled=True)
             ren = DesktopHighPrecisionRenderer(320, 180)
             ctrl = _DesktopController(app, ren, Path(tmp))
 
