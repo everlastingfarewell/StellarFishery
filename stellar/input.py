@@ -6,7 +6,6 @@ is Y and BTN_WEST (308) is X. The D-pad reports as ABS_HAT0Y with up negative.
 The right stick has been seen on both ABS_RX/RY (3/4) and ABS_Z/RZ (2/5), so the
 active pair is detected from the values themselves.
 """
-import fcntl
 import os
 import select
 import struct
@@ -31,6 +30,9 @@ class Pad:
     """Reads /dev/input/js0, exposes edges plus current state."""
 
     def __init__(self, path="/dev/input/js0"):
+        # Remote and desktop controls can use the button mappings on Windows.
+        import fcntl
+
         self.fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
         axis_count = fcntl.ioctl(self.fd, 0x80016A11, bytes(1))[0]
         self.axis_map = list(fcntl.ioctl(self.fd, 0x80406A32, bytes(256))[:axis_count])

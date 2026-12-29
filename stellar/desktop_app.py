@@ -28,15 +28,16 @@ from . import overlay
 from .app import App
 from .desktop_renderer import (
     SEA_PRESETS,
-    TIME_PRESETS,
     DesktopHighPrecisionRenderer,
     coastal_height,
+    tropical_shore_x,
 )
-from .game import SPECIES_INFO, WEAPONS
+from .desktop_coast import CABIN_POSITION, CABIN_SCALE, PIER_DECK, PIER_START, coastal_sites
+from .game import FisheryGame, SPECIES_INFO, WEAPONS
 
 
 def _draw_desktop_corner_hint(img: Image.Image, text: str):
-    """Draw a minimal, non-intrusive bottom-right shortcut pill on the desktop HUD."""
+    """Draw the shortcut hint at the bottom-right of the desktop HUD."""
     w, h = img.size
     painter = ImageDraw.Draw(img)
     f = overlay.font(max(12, h // 56))
@@ -47,8 +48,7 @@ def _draw_desktop_corner_hint(img: Image.Image, text: str):
     x0 = max(12, x1 - tw - pad_x * 2)
     y1 = h - max(14, int(h * 0.022))
     y0 = y1 - th - pad_y * 2
-    painter.rounded_rectangle((x0, y0, x1, y1), radius=8, fill=(8, 16, 24, 145),
-                              outline=(100, 195, 210, 130), width=1)
+    painter.rectangle((x0, y0, x1, y1), fill=(19, 36, 66, 216))
     painter.text((x0 + pad_x, y0 + pad_y - box[1]), text, font=f, fill=(210, 238, 242, 238))
 
 
@@ -71,7 +71,7 @@ class _DesktopController:
         self.keys = set()
         self.mouse_buttons = set()
         self.last_mouse = None
-        self.hide_hud = False
+        self.show_stats = False
         self.help_open = False
         self.vel_y = 0.0
         self.grounded = True
@@ -105,14 +105,6 @@ class _DesktopController:
         self.app._now = time.monotonic()
         self.app.note(msg)
 
-    def cycle_time(self):
-        self.ren.time_preset_idx = (self.ren.time_preset_idx + 1) % len(TIME_PRESETS)
-        name, sdir, sint, samb = TIME_PRESETS[self.ren.time_preset_idx]
-        self.app.scene.light.sun_direction = sdir
-        self.app.scene.light.sun_intensity = sint
-        self.app.scene.light.ambient = samb
-        self.notify(f"时段光照: {name}")
-
     def cycle_water_debug(self):
         self.water_debug_idx = (self.water_debug_idx + 1) % 4
         r = self.ren
@@ -135,29 +127,40 @@ class _DesktopController:
 
     def teleport_next(self):
         cam = self.app.ocean.camera
-        self.teleport_idx = (self.teleport_idx + 1) % 3
+        self.teleport_idx = (self.teleport_idx + 1) % (5 if self.app.game.expanded_coast else 3)
         self.vel_y = 0.0
         if self.teleport_idx == 0:
-            cam.x, cam.z, cam.yaw, cam.pitch = -8.5, -14.2, 1.15, -0.14
-            cam.height = float(coastal_height(cam.x, cam.z)) + 1.55
+            cam.x, cam.z, cam.yaw, cam.pitch = PIER_START + 4.6, -12.0, 1.30, -0.10
+            cam.height = PIER_DECK + 1.55
             cam.max_height = max(cam.height, 2.0)
             self.in_water = False
             self.grounded = True
             self.notify("传送: 海岸沙滩与长栈桥 (观察拍浪与湿沙)")
         elif self.teleport_idx == 1:
-            cam.x, cam.z, cam.yaw, cam.pitch = -10.5, -17.5, -0.68, -0.05
+            cabin_x, cabin_z = self.app.game.cabin_pos
+            cam.x, cam.z, cam.yaw, cam.pitch = cabin_x + 8.2, cabin_z + 4.8, -2.05, -0.03
             cam.height = float(coastal_height(cam.x, cam.z)) + 1.55
             cam.max_height = max(cam.height, 2.5)
             self.in_water = False
             self.grounded = True
             self.notify("传送: 渔场营地与热带椰林")
-        else:
+        elif self.teleport_idx == 2:
             cam.x, cam.z, cam.yaw, cam.pitch = 13.5, -13.0, 0.35, 0.12
             cam.height = max(float(coastal_height(cam.x, cam.z)) + 0.55, -2.0)
             cam.max_height = 2.0
             self.in_water = True
             self.grounded = False
             self.notify("传送: 远海珊瑚礁与热带鱼群")
+        else:
+            middle = self.teleport_idx == 3
+            cam.x, cam.z = (64.0, 12.0) if middle else (128.0, 12.0)
+            cam.yaw, cam.pitch = 1.05, -0.16
+            ground = float(coastal_height(cam.x, cam.z))
+            cam.height = ground + (5.5 if middle else 3.4)
+            cam.max_height = 2.0
+            self.in_water = True
+            self.grounded = False
+            self.notify("传送: 大陆坡中层带" if middle else "传送: 深层带与海底边界")
         self.app.cam_state.initialized = False
         self.prev_cam_xz = (cam.x, cam.z)
         self._prev_cam_y = cam.height
@@ -169,7 +172,6 @@ class _DesktopController:
         while path.exists():
             self.shot_counter += 1
             path = self.shots_dir / f"desktop-{self.shot_counter:03d}.png"
-        prev_hud = self.hide_hud
         prev_blur = self.ren.ui_blur
         if clean:
             self.ren.ui_blur = 0.0
@@ -185,7 +187,6 @@ class _DesktopController:
         )
         img.save(path)
         self.shot_counter += 1
-        self.hide_hud = prev_hud
         self.ren.ui_blur = prev_blur
         self.ren._hud_key = None
         self.notify(f"已保存高清截图: {path.name}")
@@ -230,7 +231,7 @@ class _DesktopController:
         self.keys.add(k)
         is_ctrl = ctrl_held or ("control" in self.keys)
 
-        # Ctrl+H toggles the frosted-glass Help modal anytime
+        # Keep the existing help shortcut as an alias.
         if not is_repeat and k == "h" and is_ctrl:
             self.toggle_help()
             return
@@ -242,10 +243,8 @@ class _DesktopController:
             return
 
         # Showcase hotkeys work anytime (one-shot)
-        showcase_key = f"f{k}" if not is_ctrl and k in "123456789" and len(k) == 1 else k
+        showcase_key = f"f{k}" if not is_ctrl and k in "23456789" and len(k) == 1 else k
         if not is_repeat:
-            if showcase_key == "f1":
-                self.cycle_time(); return
             if showcase_key == "f2":
                 name = self.ren.cycle_sea_preset()
                 self.notify(f"海况频谱 (64x64 FFT): {name}"); return
@@ -271,8 +270,8 @@ class _DesktopController:
                 else:
                     self.notify("当前驱动不支持线框填充")
                 return
-            if showcase_key == "f10":
-                self.hide_hud = not self.hide_hud
+            if k == "0" and not is_ctrl:
+                self.show_stats = not self.show_stats
                 return
 
         # Active menu / modal widget navigation (allows key repeat for arrow scrolling!)
@@ -326,6 +325,9 @@ class _DesktopController:
         elif k == "escape":
             if self.app.game.fishing.state == "qte":
                 self.app.game.cancel_fishing(self.app._now)
+            else:
+                self.toggle_help()
+                self.keys.add(k)
 
     def on_mouse_button(self, button: int, pressed: bool, x: float, y: float):
         """button: 1=left, 2=right, 3=middle."""
@@ -365,9 +367,14 @@ class _DesktopController:
     # -- Per-Frame Simulation & HUD Preparation --
     def step_frame(self):
         now = time.perf_counter()
-        dt = min(max(now - self.prev_t, 1e-4), 0.05)
+        elapsed = max(0.0, now - self.prev_t)
+        dt = min(max(elapsed, 1e-4), .05)
+        # The day keeps real time even when the physics step has to be capped.
+        self.app.game.clock.elapsed += elapsed
+        self.app.game.clock.illuminate(self.app.scene.light)
+        level = self.app.game.sea_level
         self.prev_t = now
-        self.fps_ema = self.fps_ema * 0.92 + (1.0 / dt) * 0.08
+        self.fps_ema = self.fps_ema * 0.92 + (1.0 / max(elapsed, 1e-4)) * 0.08
         mono = time.monotonic()
         self.app._now = mono
         self.app.fps = self.fps_ema
@@ -393,7 +400,7 @@ class _DesktopController:
             self._prev_cam_y = cam.height
             self.vel_y = 0.0
             g_ext = float(coastal_height(cam.x, cam.z))
-            self.in_water = (-g_ext >= 0.65) and (cam.height <= 0.85)
+            self.in_water = (level-g_ext >= 0.65) and (cam.height <= level + 0.85)
             self.grounded = not self.in_water
 
         swim_input_pitch = None
@@ -423,7 +430,7 @@ class _DesktopController:
                 str_in = int("d" in keys) - int("a" in keys)
                 sy, cy = math.sin(cam.yaw), math.cos(cam.yaw)
                 ground_now = float(coastal_height(old_x, old_z))
-                water_depth_now = -ground_now
+                water_depth_now = level - ground_now
 
                 # Check transitions between walking/standing and swimming in water
                 if self.in_water:
@@ -431,12 +438,12 @@ class _DesktopController:
                         self.in_water = False
                         self.vel_y = 0.0
                 else:
-                    if water_depth_now >= 0.65 and old_y <= 0.82:
+                    if water_depth_now >= 0.65 and old_y <= level + 0.82:
                         self.in_water = True
                         self.grounded = False
                         self.vel_y = max(-2.2, self.vel_y * 0.25)
                         self.ren.add_contact(old_x, old_z, 0.72, (0.0, -14.0, 0.0))
-                        self.app.game._spawn_splash(old_x, 0.08, old_z, count=14, color=(0.88, 0.96, 1.0))
+                        self.app.game._spawn_splash(old_x, level + 0.08, old_z, count=14, color=(0.88, 0.96, 1.0))
 
                 if self.in_water:
                     # TRUE 3D VIEW-ORIENTED SWIMMING:
@@ -456,7 +463,7 @@ class _DesktopController:
 
                     # Space in water: natural upward water-treading stroke toward the surface (never flies!)
                     if " " in keys:
-                        if old_y < 0.48:
+                        if old_y < level + 0.48:
                             dy += 2.6 * dt
                             if swim_input_pitch is None:
                                 swim_input_pitch = 0.65
@@ -468,7 +475,7 @@ class _DesktopController:
                     # Fluid drag on residual plunge velocity + realistic waterline surface ceiling
                     self.vel_y *= math.exp(-5.5 * dt)
                     prop_y = old_y + dy + self.vel_y * dt
-                    surface_cap = 0.56 if self.vel_y <= 0.4 else 1.25
+                    surface_cap = level + (0.56 if self.vel_y <= 0.4 else 1.25)
                     if prop_y > surface_cap:
                         prop_y = surface_cap
                         if self.vel_y > 0.0:
@@ -482,7 +489,7 @@ class _DesktopController:
                     cam.x, cam.height, cam.z = nx, ny, nz
                     self.grounded = False
                     # Walking smoothly onto dry beach exits swim into upright walk
-                    if -float(coastal_height(nx, nz)) < 0.48:
+                    if level - float(coastal_height(nx, nz)) < 0.48:
                         self.in_water = False
                         cam.height = max(cam.height, float(coastal_height(nx, nz)) + 1.55)
                         self.grounded = True
@@ -537,16 +544,16 @@ class _DesktopController:
 
                     # Seamless plunge into sea when walking down the wet shore or jumping off the pier!
                     g_new = float(coastal_height(nx, nz))
-                    if (-g_new) >= 0.65 and sup_y < -0.55 and cam.height <= 1.05:
+                    if level - g_new >= 0.65 and sup_y < level - .55 and cam.height <= level + 1.05:
                         self.in_water = True
                         self.grounded = False
-                        cam.height = min(cam.height, 0.56)
+                        cam.height = min(cam.height, level + 0.56)
                         self.vel_y = max(-2.5, self.vel_y * 0.25)
                         self.ren.add_contact(nx, nz, 0.72, (0.0, -14.0, 0.0))
-                        self.app.game._spawn_splash(nx, 0.08, nz, count=14, color=(0.88, 0.96, 1.0))
+                        self.app.game._spawn_splash(nx, level + 0.08, nz, count=14, color=(0.88, 0.96, 1.0))
 
                     # Stamp physical footprints into soft beach sand while walking on sand!
-                    if grounded and not self.in_water and -0.10 <= g_new <= 2.40 and abs(sup_y - g_new) < 0.14:
+                    if grounded and not self.in_water and level - 0.10 <= g_new <= 2.40 and abs(sup_y - g_new) < 0.14:
                         step_d = math.hypot(nx - self._last_foot_xz[0], nz - self._last_foot_xz[1])
                         if step_d >= 0.58:
                             self._last_foot_xz = (nx, nz)
@@ -568,7 +575,7 @@ class _DesktopController:
         aim_lock = (self.app.game.fishing.state != "idle") or (2 in self.mouse_buttons)
         self.app.cam_state.update(
             cam, self.app.ocean.third_person, dt, coastal_height, move_dx, move_dz,
-            aim_lock=aim_lock, move_dy=move_dy, swim_input_pitch=swim_input_pitch,
+            aim_lock=aim_lock, move_dy=move_dy, swim_input_pitch=swim_input_pitch, sea_level=level,
         )
 
         # Advance 3D fish, projectiles, ripples, splashes & fishing state machine!
@@ -597,28 +604,20 @@ class _DesktopController:
 
     def _update_hud_texture(self):
         w, h = self.ren.width, self.ren.height
-        if self.hide_hud and not self.help_open:
-            hud_key = ("hidden", w, h)
-            if hud_key != self.ren._hud_key:
-                empty = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-                self._last_hud_img = empty
-                self.ren.upload_hud(empty, key=hud_key)
-            return
-
         sea_name = SEA_PRESETS[self.ren.sea_preset_idx]["name"]
-        time_name = TIME_PRESETS[self.ren.time_preset_idx][0]
+        time_name = self.app.game.clock.label()
         rec_tag = " [REC]" if self.app.recorder.recording else (" [PLAY]" if self.app.recorder.playing else "")
 
-        # Frosted-glass Help modal (Ctrl+H): clean centered card over GPU-blurred backdrop
+        # Desktop control guide over the blurred game view.
         if self.help_open:
             status_line = (
-                f"当前状态: {self.fps_ema:4.0f} fps | {self.ren.backend_name} | {time_name} | {sea_name} | "
+                f"当前状态: {self.ren.backend_name} | {time_name} | {sea_name} | "
                 f"Loop细分:L{self.ren.subdiv_level} | CSM:{'开' if self.ren.csm_enabled else '关'} "
                 f"SSAO:{'开' if self.ren.ssao_enabled else '关'} | "
                 f"SSR:{'开' if self.ren.ssr_enabled else '关'} 焦散:{'开' if self.ren.caustics_enabled else '关'} "
                 f"泡沫:{'开' if self.ren.foam_enabled else '关'}"
             )
-            hud_key = ("help_modal", w, h, int(self.fps_ema), status_line)
+            hud_key = ("help_modal", w, h, status_line)
             if hud_key == self.ren._hud_key:
                 return
             layer = overlay.draw_help_modal(w, h, status_text=status_line)
@@ -626,8 +625,8 @@ class _DesktopController:
             self.ren.upload_hud(layer, key=hud_key)
             return
 
-        # Minimal, unobtrusive top-left HUD pill (all detailed technical flags live in Ctrl+H Help!)
-        hud_top = f"{self.fps_ema:4.0f} fps{rec_tag} · {time_name} · {sea_name}"
+        # Keep detailed graphics flags in the control guide.
+        hud_top = f"{self.fps_ema:4.0f} fps{rec_tag} · {time_name} · {sea_name}" if self.show_stats else ""
         game_hud = self.app.game_hud_text()
         show_xhair = (
             (not self.app.has_overlay())
@@ -648,7 +647,6 @@ class _DesktopController:
             round(self.app.game.fishing.progress, 2),
             round(self.app.game.fishing.hand_pull, 1),
             self.app.game.fishing.fish_thrashing,
-            int(self.fps_ema),
             modal_key,
         )
         if hud_key == self.ren._hud_key:
@@ -664,7 +662,7 @@ class _DesktopController:
             qte_img = overlay.draw_fishing_qte(self.app.game.fishing, sp_name, w, h, desktop=True)
             layer = Image.alpha_composite(layer, qte_img)
         elif not self.app.has_overlay() and not self.app.menu.message:
-            _draw_desktop_corner_hint(layer, "M 菜单  ·  Ctrl+H 帮助")
+            _draw_desktop_corner_hint(layer, "M 菜单  ·  Esc 操作说明")
 
         # Composite active modal dialogs (rename keyboard, numeric keypad, color/NURBS choice, OBJ browser)
         if self.app.keyboard.active:
@@ -818,19 +816,23 @@ def _glfw_key_to_name(glfw_mod, key: int) -> str:
 
 
 def _init_app_state(width: int, height: int, shots_dir: Path) -> App:
-    app = App(width=width, height=height, app_dir=shots_dir)
-    app.game.bottom_fn = coastal_height
+    game = FisheryGame(coastal_height)
+    game.rocks, game.forest, game.corals, game.habitats = coastal_sites(tropical_shore_x, coastal_height)
+    game.populate_coast(tropical_shore_x)
+    app = App(width=width, height=height, app_dir=shots_dir, game=game)
+    app.game.clock.illuminate(app.scene.light)
+    app.game.cabin_pos = CABIN_POSITION
+    app.game.cabin_scale = CABIN_SCALE
+    app.game.grill_pos = (-23.5, -7.8)
+    app.game.crate_pos = (-24.5, -13.0)
+    app.game.board_pos = (-24.0, -5.2)
     cam = app.ocean.camera
-    cam.x, cam.z = -8.5, -14.2
-    cam.height = float(coastal_height(cam.x, cam.z)) + 1.55
-    cam.yaw, cam.pitch = 1.15, -0.14
+    cam.x, cam.z = PIER_START + 4.6, -12.0
+    cam.height = PIER_DECK + 1.55
+    cam.yaw, cam.pitch = 1.30, -0.10
     cam.look_offset = 0.0
     cam.max_height = max(cam.height, 2.0)
     cam.constrain()
-    _, t_dir, t_int, t_amb = TIME_PRESETS[0]
-    app.scene.light.sun_direction = t_dir
-    app.scene.light.sun_intensity = t_int
-    app.scene.light.ambient = t_amb
     return app
 
 

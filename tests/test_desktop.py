@@ -5,6 +5,7 @@ import unittest
 import numpy as np
 
 from stellar.app import App
+from stellar.config import DT
 from stellar.camera_collision import MeshVolume, constrain_eye, occluding_scenery, visible_index_ranges
 from stellar.assets_hq import (
     _icosahedron_mesh,
@@ -27,7 +28,6 @@ from stellar.assets_hq import (
 )
 from stellar.desktop_renderer import (
     FFT_SIZE,
-    TIME_PRESETS,
     DesktopHighPrecisionRenderer,
     build_adaptive_coast_mesh,
     coastal_height,
@@ -36,6 +36,7 @@ from stellar.desktop_renderer import (
     tropical_shore_x,
 )
 from stellar.handheld import Camera
+from stellar.desktop_coast import COAST_LIMIT, LAND_LIMIT, SEA_LIMIT, PIER_START, PIER_LENGTH, PIER_DECK, coastal_sites, lod_for_distance
 from stellar.scene import cube, sphere
 from stellar.subdiv import loop_subdivide
 
@@ -158,6 +159,23 @@ class TestHQAssets(unittest.TestCase):
 
 
 class TestDesktopMathAndRenderer(unittest.TestCase):
+    def test_extended_coast_layout_and_detail_are_independent(self):
+        self.assertGreater(2 * COAST_LIMIT, 3 * (SEA_LIMIT - LAND_LIMIT))
+        sites = coastal_sites(tropical_shore_x, coastal_height)
+        self.assertEqual(sites, coastal_sites(tropical_shore_x, coastal_height))
+        habitats = sites[-1]
+        species = {site[0] for site in habitats}
+        self.assertTrue({"tide_pool", "eelgrass", "lanternfish", "angler", "dragonfish"} <= species)
+        self.assertGreater(max(site[3] for site in habitats) - min(site[3] for site in habitats), 680.0)
+        self.assertEqual([lod_for_distance(2, dist) for dist in (10, 40, 90)], [2, 1, 0])
+        for variant in range(4):
+            self.assertGreater(len(hq_coral_mesh(variant, 2).faces), len(hq_coral_mesh(variant, 0).faces))
+        baseline, extended = hq_pier_parts(), hq_pier_parts(extended=True)
+        vertices_per_plank = len(cube().positions)
+        old_span = float(np.ptp(baseline[0].mesh.positions[:56 * vertices_per_plank, 0]))
+        new_span = float(np.ptp(extended[0].mesh.positions[:112 * vertices_per_plank, 0]))
+        self.assertAlmostEqual(new_span, 2 * old_span, delta=.10)
+
     def test_third_person_occlusion_leaves_other_batch_pieces_visible(self):
         bounds = [((-0.5, -0.5, -0.5), (0.5, 0.5, 0.5)),
                   ((1.5, -0.5, -0.5), (2.5, 0.5, 0.5))]
@@ -307,7 +325,12 @@ class TestDesktopMathAndRenderer(unittest.TestCase):
 
         # Step water PDE + contact splash + FFT + foam
         ren.add_contact(0.5, -12.0, 0.6, (0.0, -18.0, 0.0))
-        img_noon = ren.render_to_pil(cam, app.scene, game=app.game, dt=0.03)
+        img_noon = ren.render_to_pil(cam, app.scene, game=app.game, dt=0.04)
+        # Two substeps must consume the pending impulse exactly once.
+        wave = np.frombuffer(ren.queue.read_buffer(ren.wave_bufs[ren.wave_phase]), np.float32).reshape(-1, 4)
+        self.assertLess(float(wave[:, 0].min()), -.005)
+        self.assertAlmostEqual(float(wave[:, 0].sum() / wave[:, 1].sum()),
+                               1.0 + math.exp(-.72 * DT), places=2)
         arr_noon = np.asarray(img_noon)
         self.assertEqual(arr_noon.shape, (180, 320, 3))
         self.assertGreater(float(arr_noon.std()), 15.0)
@@ -339,9 +362,37 @@ class TestDesktopMathAndRenderer(unittest.TestCase):
         ren.cycle_sea_preset()
         ren.cycle_subdiv()
         cam.x, cam.z, cam.height, cam.yaw, cam.pitch = -4.5, -19.5, 2.0, -0.55, -0.06
-        app.scene.light.sun_direction = TIME_PRESETS[2][1]
+        app.scene.light.sun_direction = (-.94, .29, .16)
         img_sunset = ren.render_to_pil(cam, app.scene, game=app.game, dt=0.03)
         self.assertGreater(float(np.asarray(img_sunset).std()), 12.0)
+
+    def test_solar_handover_and_long_cast_waves(self):
+        from pathlib import Path
+        from stellar.desktop_app import _init_app_state
+        from stellar.game import Ripple
+
+        app = _init_app_state(320, 180, Path("."))
+        cam, game = app.ocean.camera, app.game
+        ren = DesktopHighPrecisionRenderer(320, 180)
+
+        def render_at(hour):
+            game.clock.elapsed = (hour-game.clock.start_hour) % 24 * 60
+            return np.asarray(ren.render_to_pil(cam, app.scene, game=game, dt=0.), dtype=float)
+
+        for hour in (6, 18):
+            before, after = render_at(hour-.0003), render_at(hour+.0003)
+            self.assertLess(np.abs(after-before).mean(), 1.5)
+        self.assertGreater(render_at(12).mean(), render_at(0).mean()*2.)
+
+        cam.x = 16.
+        f = game.fishing
+        f.state = "waiting"
+        f.bob_x, f.bob_z = cam.x+11.5, cam.z
+        f.cast_target = (f.bob_x, game.sea_level, f.bob_z)
+        game.ripples.append(Ripple(f.bob_x, f.bob_z, ren.sim_time))
+        ren.render_to_pil(cam, app.scene, game=game, dt=2*DT)
+        wave = np.frombuffer(ren.queue.read_buffer(ren.wave_bufs[ren.wave_phase]), np.float32)
+        self.assertLess(float(wave.reshape(-1, 4)[:, 0].min()), -.005)
 
     def test_underwater_window_refracts_scene_color(self):
         width, height = 320, 180
@@ -418,9 +469,12 @@ class TestDesktopMathAndRenderer(unittest.TestCase):
             ctrl.on_key("escape", True); ctrl.on_key("escape", False)
             self.assertEqual(app.game.fishing.state, "idle")
 
-            # Ctrl+H frosted-glass Help modal + GPU backdrop blur + Esc close
-            ctrl.on_key("h", True, ctrl_held=True); ctrl.on_key("h", False, ctrl_held=True)
+            # Esc cancels the fishing action first, then opens the control guide.
+            self.assertFalse(ctrl.help_open)
+            ctrl.on_key("escape", True)
+            ctrl.on_key("escape", True)
             self.assertTrue(ctrl.help_open)
+            ctrl.on_key("escape", False)
             for _ in range(8):
                 ctrl.prev_t -= 0.05
                 ctrl.step_frame()
@@ -453,7 +507,7 @@ class TestDesktopMathAndRenderer(unittest.TestCase):
             self.assertGreaterEqual(min(fi.anchor_x for fi in app.game.fish), 6.5)
 
             # 3D view-oriented swimming: looking DOWN + W dives underwater; looking UP + W swims back UP (capped at water!)
-            cam.x, cam.z, cam.yaw, cam.pitch = 6.0, -18.0, 0.0, -0.78
+            cam.x, cam.z, cam.yaw, cam.pitch = 17.0, -24.0, math.pi / 2, -0.78
             cam.height = 0.50
             ctrl._last_cam_h = cam.height
             ctrl.in_water = True
@@ -482,14 +536,20 @@ class TestDesktopMathAndRenderer(unittest.TestCase):
             # 2) Cabin porch railing collision
             cx_c, cz_c = app.game.cabin_pos
             gy_c = float(coastal_height(cx_c, cz_c))
-            rx_r, _, _, _, _ = app.game.resolve_move_3d(cx_c + 2.7, gy_c + 1.77, cz_c + 1.35, cx_c + 3.7, gy_c + 1.77, cz_c + 1.35)
-            self.assertLess(rx_r, cx_c + 3.2)
-            # 3) Extended 16.8m Pier top floor support (both mid & seaward tip!) & underside ceiling blocking
-            _, py_top, _, p_grd, p_sup = app.game.resolve_move_3d(8.2, 2.25, app.game.pier_z, 8.2, 1.95, app.game.pier_z)
-            self.assertTrue(p_grd)
-            self.assertAlmostEqual(p_sup, 0.58, places=2)
-            _, py_ceil, _, _, _ = app.game.resolve_move_3d(2.0, -0.35, app.game.pier_z, 2.0, 0.40, app.game.pier_z, swimming=True)
-            self.assertLessEqual(py_ceil, 0.22)
+            sx, _, sz = app.game.cabin_scale
+            rail_z = cz_c + 1.35 * sz
+            rx_r, _, _, _, _ = app.game.resolve_move_3d(cx_c + 2.7 * sx, gy_c + 1.77, rail_z,
+                                                       cx_c + 3.5 * sx, gy_c + 1.77, rail_z)
+            self.assertLess(rx_r, cx_c + 3.2 * sx)
+            # The original span and the extension both support walking.
+            for x in (8.2, PIER_START + PIER_LENGTH - 0.8):
+                _, _, _, p_grd, p_sup = app.game.resolve_move_3d(x, PIER_DECK + 1.70, app.game.pier_z,
+                                                                 x, PIER_DECK + 1.35, app.game.pier_z)
+                self.assertTrue(p_grd)
+                self.assertAlmostEqual(p_sup, PIER_DECK, places=2)
+            _, py_ceil, _, _, _ = app.game.resolve_move_3d(17.0, 1.05, app.game.pier_z, 17.0, 1.65,
+                                                           app.game.pier_z, swimming=True)
+            self.assertLessEqual(py_ceil, PIER_DECK - .24)
             # 4) Rock top collision (standing solidly on boulder instead of falling through!)
             rkx, rkz, _, _, _ = next(r for r in app.game.rocks if r[4] == 0)
             r_bed = float(coastal_height(rkx, rkz))
@@ -524,13 +584,13 @@ class TestDesktopMathAndRenderer(unittest.TestCase):
             ctrl.clear_inputs()
             self.assertEqual(len(ctrl.keys), 0)
 
-            # Weapons, 3rd person toggle, numeric showcase hotkeys and legacy F10
+            # Weapons, 3rd person toggle, numeric showcase hotkeys
             ctrl.on_key("2", True, ctrl_held=True); ctrl.on_key("2", False)
             ctrl.on_mouse_button(1, True, 160, 90); ctrl.on_mouse_button(1, False, 160, 90)
             self.assertGreaterEqual(len(app.game.projectiles), 1)
             ctrl.on_key("v", True); ctrl.on_key("v", False)
             self.assertTrue(app.ocean.third_person)
-            for fk in ("1", "2", "3", "4", "5", "6", "7", "8", "9", "f10", "f10"):
+            for fk in ("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "0"):
                 ctrl.on_key(fk, True); ctrl.on_key(fk, False)
                 ctrl.step_frame()
             rgba = ren.render_rgba_array(app.ocean.camera, app.scene, game=app.game, dt=1 / 60)

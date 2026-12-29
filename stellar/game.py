@@ -11,12 +11,13 @@ Includes:
   coastal boulders & sea stacks, and underwater colorful coral reefs
 - Real-time 3D sliding AABB collision detection
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 import random
 
 import numpy as np
 
+from .desktop_coast import CHUNK, CHUNK_COUNT, COAST_LIMIT, CoastClock, MarineChunk, coastal_chunk, tide_height
 from .scene import Material, Mesh, Transform, cone, cube, cylinder, frustum, prism, sphere
 
 
@@ -78,6 +79,7 @@ class RenderPart:
     emissive: float = 0.0
     tag: str = ""
     cast_shadow: bool = True
+    motion_time: float | None = None
 
 
 # --------------------------------------------------------------------------
@@ -449,12 +451,12 @@ RECIPES = [
     {"id": "deep_sashimi",   "name": "深海刺身拼盘", "ingredients": {"stingray": 1, "moon_jelly": 1},     "value": 210, "color": (0.94, 0.52, 0.58)},
 ]
 
-MISSIONS = [
-    {"title": "新手烤鱼单",   "dish": "grilled_silver", "need": 1, "reward": 60},
-    {"title": "码头夜宵单",   "dish": "pan_butterfly",  "need": 1, "reward": 100},
-    {"title": "远洋罐头补给", "dish": "canned_fish",    "need": 1, "reward": 160},
-    {"title": "星际宴会拼盘", "dish": "deep_sashimi",   "need": 1, "reward": 280},
-]
+# MISSIONS = [
+    # {"title": "新手烤鱼单",   "dish": "grilled_silver", "need": 1, "reward": 60},
+    # {"title": "码头夜宵单",   "dish": "pan_butterfly",  "need": 1, "reward": 100},
+    # {"title": "远洋罐头补给", "dish": "canned_fish",    "need": 1, "reward": 160},
+    # {"title": "星际宴会拼盘", "dish": "deep_sashimi",   "need": 1, "reward": 280},
+# ]
 
 
 @dataclass
@@ -512,6 +514,7 @@ class FishEntity:
     flee_dz: float = 0.0
     flee_off_x: float = 0.0
     flee_off_z: float = 0.0
+    section: int = -1
 
     def scare(self, away_x, away_z, duration=2.6):
         d = math.hypot(away_x, away_z) or 1.0
@@ -519,9 +522,9 @@ class FishEntity:
         self.flee_dz = away_z / d
         self.flee_timer = max(self.flee_timer, duration)
 
-    def update(self, t, dt, bottom_fn):
+    def update(self, t, dt, bottom_fn, *, level=0.0, shore=None, respawn_clock=None):
         if not self.alive:
-            if t >= self.respawn_at:
+            if (t if respawn_clock is None else respawn_clock) >= self.respawn_at:
                 self.alive = True
                 self.flee_timer = 0.0
                 self.flee_off_x = 0.0
@@ -546,12 +549,26 @@ class FishEntity:
             self.flee_off_x *= decay
             self.flee_off_z *= decay
 
-        self.x = max(1.0, base_x + self.flee_off_x)
         self.z = base_z + self.flee_off_z
+        self.x = max(1.0, base_x + self.flee_off_x)
+        if shore is not None:
+            self.z = min(COAST_LIMIT-.5, max(-COAST_LIMIT+.5, self.z))
+            # Leave space for the fish at low tide, even during a flight burst.
+            if self.x < 20:
+                clearance = 12.0 if self.species == "silverside" else 16.0
+                self.x = max(self.x, shore(self.z) + clearance)
         self.yaw = math.atan2(dx, dz)
         bed = float(bottom_fn(self.x, self.z))
         bob = 0.16 * math.sin(a * 2.1 + self.phase)
-        self.y = min(-0.32, max(bed + 0.35, self.depth_y + bob))
+        if shore is None:
+            self.y = min(-0.32, max(bed + 0.35, self.depth_y + bob))
+        else:
+            # Small fish approach the surface in short feeding runs.
+            small = self.species == "silverside"
+            if small:
+                bob += .46 * max(0., math.cos(.81*a + self.phase))**4
+            self.y = min(level - (.105 if small else .32),
+                         max(bed + (.15 if small else .35), level + self.depth_y + bob))
 
 
 @dataclass
@@ -598,6 +615,12 @@ class FisheryGame:
         self.bottom_fn = bottom_fn
         self.enabled = True
         self.collision_enabled = True
+        self.expanded_coast = False
+        self.clock = None
+        self.sections = []
+        self.habitats = []
+        self.surface_wakes = []
+        self.cabin_scale = (1.0, 1.0, 1.0)
         self.coins = 50
         self.ammo = 16
         self.weapon = "rod"
@@ -605,8 +628,8 @@ class FisheryGame:
         self.unlocked = ["rod", "harpoon"]
         self.raw_fish = {k: 0 for k in SPECIES_INFO}
         self.cooked = {r["id"]: 0 for r in RECIPES}
-        self.mission_index = 0
-        self.completed_missions = 0
+        # self.mission_index = 0
+        # self.completed_missions = 0
         self.total_caught = 0
         self.door_open = False
         self.fire_cooldown = 0.0
@@ -730,18 +753,90 @@ class FisheryGame:
                 school.append(f)
         return school
 
+    @property
+    def sea_level(self):
+        return tide_height(self.clock.elapsed) if self.clock else 0.0
+
+    def populate_coast(self, shore):
+        """Tile the reef school in shore-relative coordinates, once per section."""
+        self.expanded_coast = True
+        self.clock = CoastClock()
+        self.shore = shore
+        self.sections = [MarineChunk() for _ in range(CHUNK_COUNT)]
+        # Approximate height and radius of the exposed body, in model metres.
+        shoreline = {"mudskipper": (.25, .23), "crab": (.19, .34), "horseshoe": (.16, .28),
+                     "barnacles": (.17, .30), "mussels": (.14, .30), "starfish": (.11, .33),
+                     "seaweed": (.33, .22)}
+        for kind, x, y, z, scale, _ in self.habitats:
+            if kind in shoreline:
+                height, radius = shoreline[kind]
+                self.sections[coastal_chunk(z)].intertidal.append((x, y, z, height*scale, radius*scale))
+        template = self._spawn_fish_population()
+        self.fish = []
+        for index, section in enumerate(self.sections):
+            rng = random.Random(4101 + index)
+            for source in template:
+                z = index * CHUNK - COAST_LIMIT + source.anchor_z % CHUNK
+                # Avoid piling whole shoals up along the shallow-water clearance line.
+                x = max(6.5, shore(z) + source.anchor_x + 6.0)
+                fish = replace(source, section=index, anchor_x=x, anchor_z=z,
+                               phase=rng.uniform(0, math.tau))
+                fish.update(0, 0, self.bottom_fn, shore=shore)
+                section.fish.append(fish)
+                self.fish.append(fish)
+
+    def nearby_fish(self, z, radius):
+        if not self.sections:
+            yield from self.fish
+            return
+        # A fish can flee 14 m beyond its orbit (at most 2.8 m).
+        lo = coastal_chunk(z - radius - 17)
+        hi = coastal_chunk(z + radius + 17)
+        for section in self.sections[lo:hi+1]:
+            yield from section.fish
+
+    def _step_schools(self, dt, sim_time, player):
+        self.surface_wakes.clear()
+        if not self.sections:
+            for fish in self.fish:
+                fish.update(sim_time, dt, self.bottom_fn)
+            return
+        active = coastal_chunk(player.z if player else self.pier_z)
+        level = self.sea_level
+        for index in range(max(0, active-1), min(len(self.sections), active+2)):
+            section = self.sections[index]
+            step = section.advance(abs(index-active), dt, self.clock.daylight)
+            if not step:
+                continue
+            for fish in section.fish:
+                ox, oz = fish.x, fish.z
+                fish.update(section.motion_time, step, self.bottom_fn, level=level,
+                            shore=self.shore, respawn_clock=sim_time)
+                if not fish.alive or not player or abs(fish.x-player.x) > 8 or abs(fish.z-player.z) > 8:
+                    continue
+                depth = level - fish.y
+                reach = .55 if fish.species == "silverside" else .8
+                if depth >= reach:
+                    continue
+                dx, dz = fish.x-ox, fish.z-oz
+                distance = math.hypot(dx, dz)
+                if distance < 1e-5 or distance > 1.5:
+                    continue
+                strength = (1 - depth/reach)**2 * min(1.0, distance/step) * step
+                self.surface_wakes.append((fish.x, fish.z, dx/distance, dz/distance, strength))
+
     def announce(self, msg, now=0.0):
         self.banner_text = msg
         self.banner_until = now + 3.2
 
-    def current_mission(self):
-        return MISSIONS[self.mission_index % len(MISSIONS)]
+    # def current_mission(self):
+        # return MISSIONS[self.mission_index % len(MISSIONS)]
 
-    def mission_summary(self):
-        m = self.current_mission()
-        dish_name = next(r["name"] for r in RECIPES if r["id"] == m["dish"])
-        have = self.cooked.get(m["dish"], 0)
-        return f"任务:{m['title']} ({dish_name} {have}/{m['need']}, 奖{m['reward']}金)"
+    # def mission_summary(self):
+        # m = self.current_mission()
+        # dish_name = next(r["name"] for r in RECIPES if r["id"] == m["dish"])
+        # have = self.cooked.get(m["dish"], 0)
+        # return f"任务:{m['title']} ({dish_name} {have}/{m['need']}, 奖{m['reward']}金)"
 
     def raw_summary(self):
         parts = [f"{SPECIES_INFO[k]['name']}×{v}" for k, v in self.raw_fish.items() if v > 0]
@@ -807,7 +902,7 @@ class FisheryGame:
     # -- Fishing Rod + Dual-Stick QTE Flow -------------------------------
     def cast_rod(self, camera, sim_time=0.0, now=0.0):
         """Cast fishing line onto water ahead of the player."""
-        if camera.height < -0.2:
+        if camera.height < self.sea_level - 0.2:
             self.announce("水下无法甩竿，请上浮到水面或站在栈桥上!", now)
             return False
         f = self.fishing
@@ -822,8 +917,8 @@ class FisheryGame:
         target = None
         for dist in (7.5, 9.5, 5.5, 11.5):
             tx, tz = camera.x + fx * dist, camera.z + fz * dist
-            if float(self.bottom_fn(tx, tz)) < -0.22:
-                target = (tx, 0.0, tz)
+            if float(self.bottom_fn(tx, tz)) < self.sea_level - 0.22:
+                target = (tx, self.sea_level, tz)
                 break
         if target is None:
             self.announce("前方不是海面! 请面向大海抛竿", now)
@@ -848,7 +943,7 @@ class FisheryGame:
             self.announce("已收竿", now)
 
     def _pick_species_at(self, x, z):
-        depth = -float(self.bottom_fn(x, z))
+        depth = self.sea_level - float(self.bottom_fn(x, z))
         if depth < 2.2:
             return self._rng.choice(("silverside", "silverside", "butterflyfish"))
         if depth < 5.0:
@@ -879,7 +974,7 @@ class FisheryGame:
             f.thrash_timer = (self._rng.uniform(1.1, 1.7) if f.fish_thrashing
                               else self._rng.uniform(1.5, 2.3))
             if f.fish_thrashing:
-                self._spawn_splash(f.bob_x, 0.08, f.bob_z, count=10, color=(0.88, 0.96, 1.0))
+                self._spawn_splash(f.bob_x, self.sea_level + 0.08, f.bob_z, count=10, color=(0.88, 0.96, 1.0))
                 self.ripples.append(Ripple(f.bob_x, f.bob_z, sim_time, strength=1.5))
 
         sp_info = SPECIES_INFO[f.hooked_species]
@@ -902,7 +997,7 @@ class FisheryGame:
         pull_ratio = 0.12 + 0.65 * f.progress
         f.bob_x = base_tx + (camera.x - base_tx) * pull_ratio + math.sin(sim_time * 14.0) * (0.35 if f.fish_thrashing else 0.10)
         f.bob_z = base_tz + (camera.z - base_tz) * pull_ratio + math.cos(sim_time * 11.0) * (0.35 if f.fish_thrashing else 0.10)
-        f.bob_y = -0.06 if f.fish_thrashing else 0.02
+        f.bob_y = self.sea_level + (-0.06 if f.fish_thrashing else 0.02)
 
         # Safe zone evaluation (forgiving reaction window)
         if f.tension > f.safe_hi:
@@ -931,7 +1026,7 @@ class FisheryGame:
             f.state = "leaping"
             f.timer = 0.0
             f.leap_shot = False
-            f.leap_x, f.leap_y, f.leap_z = f.bob_x, 0.25, f.bob_z
+            f.leap_x, f.leap_y, f.leap_z = f.bob_x, self.sea_level + 0.25, f.bob_z
             # Arc gracefully toward a spot 3.2m in front of the player!
             aim_x = camera.x + math.sin(camera.yaw) * 3.4
             aim_z = camera.z + math.cos(camera.yaw) * 3.4
@@ -939,7 +1034,7 @@ class FisheryGame:
             f.leap_vx = (aim_x - f.leap_x) / flight
             f.leap_vz = (aim_z - f.leap_z) / flight
             f.leap_vy = 5.8
-            self._spawn_splash(f.bob_x, 0.15, f.bob_z, count=18, color=(0.90, 0.98, 1.0))
+            self._spawn_splash(f.bob_x, self.sea_level + 0.15, f.bob_z, count=18, color=(0.90, 0.98, 1.0))
             self.ripples.append(Ripple(f.bob_x, f.bob_z, sim_time, strength=2.2))
             # Auto-ready gun so player can immediately shoot the leaping fish!
             self.weapon = self.last_gun
@@ -1008,20 +1103,20 @@ class FisheryGame:
                 self.cooked_props.append((rec["id"], (gx + (slot - 2) * 0.22, gy, gz - 0.65)))
                 if len(self.cooked_props) > 8:
                     self.cooked_props.pop(0)
-                self.announce(f"烹饪完成: {rec['name']}! (可交任务或出售)", now)
+                self.announce(f"烹饪完成: {rec['name']}! (可在营地出售)", now)
                 return rec["name"]
         self.announce("生鱼材料不足，先去海边钓鱼/捕鱼吧!", now)
         return None
 
     def deliver_or_sell(self, now=0.0):
-        m = self.current_mission()
-        if self.cooked.get(m["dish"], 0) >= m["need"]:
-            self.cooked[m["dish"]] -= m["need"]
-            self.coins += m["reward"]
-            self.completed_missions += 1
-            self.mission_index += 1
-            self.announce(f"完成【{m['title']}】! +{m['reward']} 金币!", now)
-            return True
+        # m = self.current_mission()
+        # if self.cooked.get(m["dish"], 0) >= m["need"]:
+            # self.cooked[m["dish"]] -= m["need"]
+            # self.coins += m["reward"]
+            # self.completed_missions += 1
+            # self.mission_index += 1
+            # self.announce(f"完成【{m['title']}】! +{m['reward']} 金币!", now)
+            # return True
         earned = 0
         for rec in RECIPES:
             cnt = self.cooked[rec["id"]]
@@ -1040,7 +1135,7 @@ class FisheryGame:
             self.coins += earned
             self.announce(f"售出生鱼 +{earned} 金币 (烤炉加工更值钱!)", now)
             return True
-        self.announce("没有可交付的料理或渔获", now)
+        self.announce("没有可出售的料理或渔获", now)
         return False
 
     # -- Contextual Station Interaction ----------------------------------
@@ -1049,8 +1144,8 @@ class FisheryGame:
         stations = [
             ("grill", self.grill_pos, 2.8, "营地烤炉: 按 X 烹饪料理"),
             ("crate", self.crate_pos, 2.8, "弹药箱: 按 X 补给弹药 (20金)"),
-            ("board", self.board_pos, 2.8, "任务板: 按 X 交任务/卖鱼"),
-            ("door", (self.cabin_pos[0] + 2.2, self.cabin_pos[1]), 2.6,
+            ("board", self.board_pos, 2.8, "收购处: 按 X 出售料理或渔获"),
+            ("door", (self.cabin_pos[0] + 2.2 * self.cabin_scale[0], self.cabin_pos[1]), 2.6,
              "渔夫小屋门: 按 X " + ("关门" if self.door_open else "开门")),
         ]
         for key, (sx, sz), rad, prompt in stations:
@@ -1088,21 +1183,22 @@ class FisheryGame:
         # Swimming/diving scares nearby fish & leaves surface ripples!
         if player_cam is not None and cam_state is not None:
             if cam_state.locomotion in ("swim", "dive") and cam_state.speed > 0.45:
-                if sim_time - self._last_swim_ripple > 0.35:
+                if not self.expanded_coast and sim_time - self._last_swim_ripple > 0.35:
                     self._last_swim_ripple = sim_time
                     self.ripples.append(Ripple(player_cam.x, player_cam.z, sim_time, strength=0.9))
                 scared_any = False
-                for fish in self.fish:
+                for fish in self.nearby_fish(player_cam.z, 6.8):
                     if not fish.alive:
                         continue
                     dx, dz = fish.x - player_cam.x, fish.z - player_cam.z
-                    if dx * dx + dz * dz < 6.8 * 6.8:
+                    if dx * dx + dz * dz + (fish.y - player_cam.height)**2 < 6.8 * 6.8:
                         fish.scare(dx, dz, duration=2.8)
                         scared_any = True
                 if scared_any and now - self._last_scare_msg > 4.5 and self.fishing.state == "idle":
                     self._last_scare_msg = now
                     self.announce("游泳水声惊走了周围的鱼群!", now)
 
+        level = self.sea_level
         # Update fishing rod state machine (casting -> waiting -> qte / leaping)
         f = self.fishing
         if f.state == "casting":
@@ -1116,12 +1212,12 @@ class FisheryGame:
             if u >= 1.0:
                 f.state = "waiting"
                 f.timer = 0.0
-                f.bob_y = 0.02
-                self._spawn_splash(tx, 0.08, tz, count=8, color=(0.86, 0.96, 1.0))
+                f.bob_y = level + 0.02
+                self._spawn_splash(tx, level + 0.08, tz, count=8, color=(0.86, 0.96, 1.0))
                 self.ripples.append(Ripple(tx, tz, sim_time, strength=1.1))
         elif f.state == "waiting":
             f.timer += dt
-            f.bob_y = 0.03 + 0.035 * math.sin(sim_time * 4.5)
+            f.bob_y = level + 0.03 + 0.035 * math.sin(sim_time * 4.5)
             if f.timer >= f.wait_duration:
                 f.state = "qte"
                 f.timer = 0.0
@@ -1132,7 +1228,7 @@ class FisheryGame:
                 f.slack_risk = 0.0
                 f.fish_thrashing = False
                 f.thrash_timer = 1.4
-                self._spawn_splash(f.bob_x, 0.10, f.bob_z, count=14, color=(0.95, 0.96, 0.85))
+                self._spawn_splash(f.bob_x, level + 0.10, f.bob_z, count=14, color=(0.95, 0.96, 0.85))
                 self.ripples.append(Ripple(f.bob_x, f.bob_z, sim_time, strength=1.8))
                 sp_name = SPECIES_INFO[f.hooked_species]["name"]
                 self.announce(f"{sp_name} 咬钩了! 保持指针在绿区内收线!", now)
@@ -1142,7 +1238,11 @@ class FisheryGame:
             f.leap_y += f.leap_vy * dt
             f.leap_z += f.leap_vz * dt
             f.leap_vy -= 5.2 * dt
-            if f.leap_y <= max(0.0, float(self.bottom_fn(f.leap_x, f.leap_z))) or f.timer > 2.5:
+            landing = float(self.bottom_fn(f.leap_x, f.leap_z))
+            if f.leap_y <= max(level, landing) or f.timer > 2.5:
+                if landing < level and f.leap_y <= level and not f.leap_shot:
+                    self._spawn_splash(f.leap_x, level+.05, f.leap_z, count=12, color=(.85, .97, 1.))
+                    self.ripples.append(Ripple(f.leap_x, f.leap_z, sim_time, strength=1.5))
                 if not f.leap_shot:
                     # Still landed normal 1x catch!
                     self.raw_fish[f.hooked_species] += 1
@@ -1153,8 +1253,7 @@ class FisheryGame:
                 self.weapon = "rod"
 
         # Update 3D fish swimming
-        for fish in self.fish:
-            fish.update(sim_time, dt, self.bottom_fn)
+        self._step_schools(dt, sim_time, player_cam)
 
         # Update projectiles & check segment-vs-sphere hits against leaping fish + swimming fish
         alive_proj = []
@@ -1163,7 +1262,7 @@ class FisheryGame:
             if p.age >= p.max_age:
                 continue
             ox, oy, oz = p.x, p.y, p.z
-            if oy > 0.0:
+            if oy > level:
                 p.vy -= 4.2 * dt
             else:
                 p.vx *= max(0.0, 1.0 - 0.55 * dt)
@@ -1173,9 +1272,9 @@ class FisheryGame:
             p.y += p.vy * dt
             p.z += p.vz * dt
 
-            if not p.crossed_water and oy >= 0.0 and p.y < 0.0:
+            if not p.crossed_water and oy >= level > p.y and self.bottom_fn(p.x, p.z) < level:
                 p.crossed_water = True
-                self._spawn_splash(p.x, 0.05, p.z, count=10, color=(0.82, 0.94, 0.98))
+                self._spawn_splash(p.x, level + 0.05, p.z, count=10, color=(0.82, 0.94, 0.98))
                 self.ripples.append(Ripple(p.x, p.z, sim_time, strength=1.2))
 
             # Check hit against airborne leaping fish (How to Fish double-catch bonus!)
@@ -1198,7 +1297,8 @@ class FisheryGame:
             if hit_fish:
                 if p.blast > 0:
                     self._spawn_splash(p.x, p.y, p.z, count=18, color=(0.45, 0.95, 1.0))
-                    self.ripples.append(Ripple(p.x, p.z, sim_time, strength=2.2))
+                    if abs(p.y - level) < 1.5:
+                        self.ripples.append(Ripple(p.x, p.z, sim_time, strength=2.2))
                 else:
                     self._spawn_splash(p.x, p.y, p.z, count=8, color=(0.95, 0.95, 0.72))
                 continue
@@ -1244,7 +1344,7 @@ class FisheryGame:
 
     def _check_fish_hit(self, x0, y0, z0, x1, y1, z1, blast, sim_time, now):
         caught = []
-        for f in self.fish:
+        for f in self.nearby_fish(z0, abs(z1-z0) + blast + 2):
             if not f.alive:
                 continue
             hit_r = SPECIES_INFO[f.species]["radius"] + 0.35 + blast
@@ -1299,6 +1399,22 @@ class FisheryGame:
         ]
         if not self.door_open:
             boxes.append((cx + 1.90, cx + 2.18, gy + 0.18, gy + 2.18, cz - 0.64, cz + 0.64))
+        if self.expanded_coast:
+            from .desktop_coast import PIER_DECK, PIER_LENGTH, PIER_START
+            sx, _, sz = self.cabin_scale
+            cabin_boxes = boxes[:15] + boxes[17:]
+            boxes = [(cx + (a - cx) * sx, cx + (b - cx) * sx, y0, y1,
+                      cz + (c - cz) * sz, cz + (d - cz) * sz)
+                     for a, b, y0, y1, c, d in cabin_boxes]
+            boxes.extend((
+                (PIER_START, PIER_START + PIER_LENGTH, PIER_DECK - .24, PIER_DECK, pz - 1.12, pz + 1.12),
+                (PIER_START + .48, PIER_START + PIER_LENGTH - .4, PIER_DECK, PIER_DECK + .54,
+                 pz - 1.12, pz - .94),
+            ))
+            for i in range(10):
+                x = PIER_START - 5.0 + i * .50
+                top = .52 + (PIER_DECK - .52) * (i + 1) / 10
+                boxes.append((x, x + .50, top - .10, top, pz - 1.10, pz + 1.10))
         # Camp BBQ Grill, Fish-Prep Worktable, Ammo Crate & Mission Board
         gx, gz = self.grill_pos
         ggy = float(self.bottom_fn(gx, gz))
@@ -1318,15 +1434,19 @@ class FisheryGame:
         # 1. Porch support posts & fish barrel
         cx, cz = self.cabin_pos
         gy = float(self.bottom_fn(cx, cz))
+        sx, _, sz = self.cabin_scale
         for pz_off in (-1.92, -0.78, 0.78, 1.92):
-            cyls.append((cx + 3.32, cz + pz_off, 0.12, gy + 0.10, gy + 2.75))
-        cyls.append((cx + 2.78, cz + 1.42, 0.30, gy + 0.18, gy + 0.92))
+            cyls.append((cx + 3.32 * sx, cz + pz_off * sz, .12 * max(sx, sz), gy + .10, gy + 2.75))
+        cyls.append((cx + 2.78 * sx, cz + 1.42 * sz, .30 * max(sx, sz), gy + .18, gy + .92))
 
         # 2. All 18 wooden pier pilings / mooring bollards along the 16.5m pier (solid above & underwater!)
         pz = self.pier_z
-        for px in (-6.8, -4.8, -2.8, -0.8, 1.2, 3.2, 5.2, 7.2, 9.4):
+        from .desktop_coast import PIER_DECK, PIER_POSTS
+        pile_positions = PIER_POSTS if self.expanded_coast else (-6.8, -4.8, -2.8, -0.8, 1.2, 3.2, 5.2, 7.2, 9.4)
+        for px in pile_positions:
             for sgn in (-1.0, 1.0):
-                cyls.append((px, pz + sgn * 1.02, 0.16, -3.2, 1.30))
+                low, high = (-11.8, PIER_DECK + .72) if self.expanded_coast else (-3.2, 1.30)
+                cyls.append((px, pz + sgn * 1.02, 0.16, low, high))
 
         # 3. Tropical grove tree trunks near player (palms, banana clumps & inland banyan trees)
         for fx, fz, kind, fsc, _ in self.forest:
@@ -1341,7 +1461,7 @@ class FisheryGame:
 
         # 4. Scattered mid/upper beach coconut palms near player (kept well back from wet sand!)
         from .handheld import palms as _palms_fn
-        for px_p, pz_p, size in _palms_fn(ref_x, ref_z, 14):
+        for px_p, pz_p, size in (() if self.expanded_coast else _palms_fn(ref_x, ref_z, 14)):
             if px_p > -14.0 or math.hypot(px_p - cx, pz_p - cz) < 5.6:
                 continue
             py = float(self.bottom_fn(px_p, pz_p))
@@ -1414,6 +1534,10 @@ class FisheryGame:
 
         Returns `(x, eye_y, z, grounded, support_y)`.
         """
+        if self.expanded_coast:
+            from .desktop_coast import COAST_LIMIT, LAND_LIMIT, SEA_LIMIT
+            new_x = min(max(new_x, LAND_LIMIT + radius), SEA_LIMIT - radius)
+            new_z = min(max(new_z, -COAST_LIMIT + radius), COAST_LIMIT - radius)
         terrain_new = float(self.bottom_fn(new_x, new_z))
         if not self.collision_enabled:
             body_h = 0.42 if swimming else eye_height

@@ -14,7 +14,7 @@
   - **M4 写实热带资产与完整交互**：
     - **100% 热带植物与真 3D 实体立体叶片（零 `discard`，原生硬件 4× MSAA 丝滑边缘）**：54 环无缝阶梯叶痕椰子树（每株约 520 根真 3D 弧形 V 折小叶）、3 级 Weber-Penn 热带榕树（成簇立体卵叶+气生根）、真 3D 风裂平行波纹芭蕉丛与立体海岸剑蕨，彻底消除透叶天空锯齿颗粒与屏闪。
     - **高精雕塑地貌与水下生物**：1280 面/瓣（L2 达 5120 面/瓣）向量化折痕玄武岩礁石（3D Triplanar 多尺度碎石法线）、4 种高精度珊瑚礁（3 级鹿角珊瑚/迷宫脑珊瑚/60 段褶皱桌状珊瑚/中空沟槽管海绵）、5 种解剖级热带鱼与蝠鲼/海月水母（含 GPU 实时摆尾/振翅/伞状脉动动画）。
-    - **工艺木材与完整玩法**：16.8m 加长渡口、渔夫小屋、烤炉/工作台/弹药箱/任务板（木板山纹年轮+木节+倒角拼缝+竖柱顺纹+独立麻绳材质+水线湿木反光）；全 3D 滑动碰撞（树干/木屋护栏/加长栈桥上下表面/礁石顶部）；真实重力跳跃 + 水中 3D 随视角朝向游泳；人物中心滚轮无级变焦（第三人称 8.5m..1.5m ↔ 第一人称 60°..28° FOV）；简洁 HUD + `Ctrl+H` GPU 毛玻璃模糊帮助弹窗。
+    - **工艺木材与完整玩法**：33.8m 加长渡口、渔夫小屋、烤炉/工作台/弹药箱/交易板（木板山纹年轮+木节+倒角拼缝+竖柱顺纹+独立麻绳材质+水线湿木反光）；全 3D 滑动碰撞（树干/木屋护栏/加长栈桥上下表面/礁石顶部）；真实重力跳跃 + 水中 3D 随视角朝向游泳；人物中心滚轮无级变焦（第三人称 8.5m..1.5m ↔ 第一人称 60°..28° FOV）；简洁 HUD + `Esc` GPU 毛玻璃模糊帮助弹窗。
 - **当前分支**：`feat/webrtc-gpu-fishery`（已同步推送至 `origin/feat/webrtc-gpu-fishery`）。
 - **验证状态**：**59/59 项单元与 GPU 回归测试全过**（含水下脑珊瑚零 NaN 黑斑与双缓冲流水线回读防回归测试）；本机 Arch Wayland（Intel Iris Xe + Mesa OpenGL 4.6 Core）下 `./run_desktop.sh --smoke-frames 20` 实机窗口 20 帧渲染与退出正常（退出码 0），1280×720 4× MSAA 全特效实测 **30–42 fps**。
 
@@ -86,7 +86,7 @@ cd ~/programs_mine/graph_project/StellarFishery
 | **Pass 2** | `desktop_world.wgsl` (`sky_vs/fs`, `opaque_vs/fs`) | CSM + `ocean_field` + `foam_state` → 4× MSAA `hdr_msaa` / `opaque_color` + `opaque_gbuf` + Reversed-Z `depth32float` | 物理 Rayleigh/Mie 大气与云层；M2 粉质干沙（Oren-Nayar 柔光 + 暖凹坑反弹 + 风蚀沙纹 + 石英闪点）+ 动态暗色镜面湿沙 + 水下水蚀 Y 型交织沙浪；C∞ 平滑高斯细胞水底焦散与明暗光斑调制；3D Triplanar 礁石、工艺木纹、粗糙热带树皮、3D 实体叶片 SSS、珊瑚钙化孔隙与鱼类鳞片 PBR |
 | **Pass 3** | `desktop_post.wgsl` (`ssao_fs`, `ssao_blur_fs`, `ssao_apply_fs`) | `opaque_gbuf` → 半分辨率 `ssao_blur` → 乘算叠加至 `opaque_color` 与 `hdr_msaa` | 16 核世界空间半球 SSAO（含退化法线 NaN 防护与天空背景细树冠防暗边放松）+ 3×3 深度双边模糊 |
 | **Pass 4a/4b** | `desktop_water.wgsl` (`water_vs/fs`) + `pipe_bubble_fx` (`bubble_fs`) + `pipe_viewmodel` | 8 级 Clipmap + 海洋模拟缓冲 + `opaque_color/gbuf` → `scene_hdr (rgba16float)` | 浅化衰减 + 远距粗糙度抗闪烁 + 4 层微细法线 + 防漏光折射 + Beer-Lambert 吸收 + 24 步 SSR + 波峰 SSS + Snell 窗口/TIR + 4 尺度微气泡岸线泡沫（开阔无泡区提前跳过 Voronoi）；紧接 Alpha 混合透明微气泡/海雾管线；4b 独立清深度绘手持武器/钓竿 |
-| **Pass 5** | `desktop_post.wgsl` (`post_fs`) | `scene_hdr` + `hud_tex (rgba8unorm)` → 窗口输出 / 双缓冲回读纹理 | NaN 净化 + Karis 加权紧致 8 核柔光 Bloom + `Ctrl+H` 24-tap 高斯毛玻璃背景虚化 + 水下暗角 + ACES Filmic 色调映射 + Gamma 2.2 + 缓存 HUD/菜单合成 |
+| **Pass 5** | `desktop_post.wgsl` (`post_fs`) | `scene_hdr` + `hud_tex (rgba8unorm)` → 窗口输出 / 双缓冲回读纹理 | NaN 净化 + Karis 加权紧致 8 核柔光 Bloom + `Esc` 24-tap 高斯毛玻璃背景虚化 + 水下暗角 + ACES Filmic 色调映射 + Gamma 2.2 + 缓存 HUD/菜单合成 |
 
 ### 3.2 与 `docs/assign_requirement.md` 40 分标准对照
 
@@ -100,29 +100,34 @@ cd ~/programs_mine/graph_project/StellarFishery
   7. 记录：多帧录制/回放/WebP 导出 + 无菜单高清 PNG 截图（`F8` 或菜单）。
 - **高级要求加分项（满分 5 分，超额覆盖 6 项纯自研“造轮子”能力）**：
   1. **NURBS 曲面建模**（[nurbs.py](file:///home/520zyp/programs_mine/graph_project/StellarFishery/stellar/nurbs.py)，Cox-de Boor 递推，4 预设 + 控制点高度/权重实时编辑）+ **自研 Loop 细分曲面**（[subdiv.py](file:///home/520zyp/programs_mine/graph_project/StellarFishery/stellar/subdiv.py)，`F3` + `F9` 现场对比）。
-  2. **实时 3D 碰撞检测**（[game.py](file:///home/520zyp/programs_mine/graph_project/StellarFishery/stellar/game.py)，树干/木屋护栏/16.8m 栈桥顶底面/礁石顶面滑动 3D 碰撞，菜单可开关）。
+  2. **实时 3D 碰撞检测**（[game.py](file:///home/520zyp/programs_mine/graph_project/StellarFishery/stellar/game.py)，树干/木屋护栏/33.8m 栈桥顶底面/礁石顶面滑动 3D 碰撞，菜单可开关）。
   3. **高级光照与水面光学**：2 级 CSM 软阴影 + 物理 GPU-FFT 涌浪驱动的 C∞ 平滑色散 **Caustic（焦散）** 与明暗光斑 + 位移海洋 + **SSAO** + SSR 反射/屏幕空间折射 + ACES HDR（`F4`/`F5`/`F6` 均可现场开关对比）。
-  4. **完整 3D 游戏玩法**：*How to Fish* 循环（抛竿 → 咬钩 → 平衡拉力条 QTE → 大鱼跃空射击双倍金币 → 烤炉烹饪 → 任务板交付/解锁武器 + 3D 随视角潜水游泳惊鱼）。
-  5. **精细建筑与生态资产**：16.8m 热带栈桥（带护栏麻绳、灯笼、潮湿木桩）、渔夫小屋（可开关铰链门、反光窗格、山纹墙板）、营地烤炉/工作台/弹药箱/任务板、3D 实体热带椰林/芭蕉/榕树、4 类雕塑珊瑚与 5 类解剖级鱼群。
+  4. **完整 3D 游戏玩法**：*How to Fish* 循环（抛竿 → 咬钩 → 平衡拉力条 QTE → 大鱼跃空射击双倍金币 → 烤炉烹饪 → 出售料理/解锁武器 + 3D 随视角潜水游泳惊鱼）。
+  5. **精细建筑与生态资产**：33.8m 热带栈桥（带护栏麻绳、灯笼、潮湿木桩）、渔夫小屋（可开关铰链门、反光窗格、山纹墙板）、营地烤炉/工作台/弹药箱/交易板、3D 实体热带椰林/芭蕉/榕树、4 类雕塑珊瑚与 5 类解剖级鱼群。
   6. **复杂材质效果**：粉质干沙与镜面拍岸湿沙、水蚀交织海底沙浪、3D Triplanar 玄武岩礁石、山纹年轮与木节工艺木、粗糙环形叶痕椰树皮、实体叶脉 SSS 与透明薄膜水下微气泡。
 
 ---
 
 ## 4. 桌面键鼠操作与答辩热键
 
+沿岸 720 米划分为 20 个宽 36 米的区块。每个区块从沙滩延伸至深海，包含相同的鱼群配置和独立的运动时钟。玩家所在区块逐帧更新，两侧相邻区块每 0.2 秒更新一次，运动速度降至 35%。其他区块冻结，重新进入时从原来的位置继续游动。
+
+桌面版从 09:00 开始，现实 24 分钟对应游戏一天。日光在 06:00 至 18:00 从海侧（东）移动至陆侧（西），夜间由较弱的月光沿同向移动。光色按时刻插值 HSL，再转为线性 RGB。潮汐独立于日照，按[平均半日潮](https://oceanservice.noaa.gov/education/tutorial_tides/tides05_lunarday.html)折算，两次高潮间隔 745 秒，潮位振幅 0.28 米。近岸短浪叠加在潮位上。
+
+玩家涉水、游泳、鱼群近水面游动和跃鱼落水都会扰动局部波面。潮间带生物部分露出水面时，涌浪会在它们周围留下泡沫。水面上方加强了反射和水下光衰减，水下仰视保留折射窗口。
+
 - **移动与游泳**：`WASD` 移动（`Shift` 加速）；陆地 `Space` 真实物理重力跳跃；涉水进入海湾后自动切换**3D 随视角游泳**（视角朝下按 `W` 下潜、朝上按 `W` 上浮，水面自动封顶不飞天，已移除 `Ctrl` 下潜）。
 - **视角与变焦**：**鼠标右键拖动**（或方向键）转视角；**滚轮**围绕人物位置平滑缩放视距与光学焦距（第三人称 `8.5m..1.5m` ↔ 第一人称 `60°..28° FOV`，角色脚步不位移）；`V / Tab` 切换第一/三人称。
 - **钓鱼与互动**：`Ctrl+1–4` 切换工具（海钓竿 / 鱼叉枪 / 霰弹枪 / 电击发射器）；**左键**抛竿或射击；进入**钓鱼 QTE** 后按住左键或 `S` 拉杆增拉力、`W` 送杆降拉力，不操作时自然松弛不会误断线；**中键 / `K`** 投放水面冲击波纹；`F` 与营地设施互动。
 - **菜单与帮助**：
-  - `Ctrl + H`：弹出/关闭**GPU 毛玻璃虚化帮助面板**（收纳全部键鼠与 `1–9`、`F10` 热键说明，默认视野保持干净）。
+  - `Esc`：漫游时打开或关闭**操作说明**（收纳全部键鼠与 `2–9`、`0` 热键说明，默认视野保持干净）。
   - `M` 或 `Enter`：开关 8 页课程基础功能菜单（方向键导航、`Enter` 确认、`Esc / Backspace` 返回关闭）。
-- **答辩演示热键（`1–9`、`F10`）**：
-  - `1` 时段光照（热带晴空 / 上午海湾 / 金色日落 / 逆光碎金）
+- **答辩演示热键（`2–9`、`0`）**：
   - `2` 64×64 FFT 海况频谱（平镜浅湾 / 热带微风 / 涌浪海湾 / 风浪大作）
   - `3` **Loop 细分曲面等级（L0 → L1 → L2）**
   - `4` 开关 **SSAO** · `5` 开关 **双级联 CSM 软阴影** · `6` 轮换水面光学对比（全开 / 关 SSR / 关焦散 / 关泡沫）
   - `7` 一键传送（栈桥 ↔ 营地 ↔ 水下珊瑚礁） · `8` 高清截图至 `shots/desktop-NNN.png`
-  - `9` **通用线框模式**（展示 Clipmap、自适应海岸与 Loop 细分拓扑） · `F10` 隐显全部 HUD
+  - `9` **通用线框模式**（展示 Clipmap、自适应海岸与 Loop 细分拓扑） · `0` 开关左上角帧率、游戏时间与海况，默认关闭
 
 ---
 
@@ -134,12 +139,13 @@ run.sh                        早期独立海洋 demo 启动脚本
 shaders/
   desktop_ocean_sim.wgsl      [M1] 64x64 3级联 FFT + 2D Wave PDE + 雅可比泡沫/湿沙/脚印计算着色器
   desktop_world.wgsl          [M1-M4] CSM + 天空 + 粉质干沙/水蚀海底沙浪 + C∞ 焦散光斑 + Triplanar 礁石/木纹/树皮/3D叶片/珊瑚/鱼/透明微气泡
+  desktop_sky.wgsl            日月、云层与水面倒影共用的天空着色函数
   desktop_water.wgsl          [M1] 8级 Clipmap + 微细法线 + 折射/Beer-Lambert + SSR + SSS + Snell + 4尺度泡沫
   desktop_post.wgsl           [M3] 半分辨率 SSAO + 3x3 双边模糊 + Karis Bloom + 毛玻璃虚化 + ACES + HUD 合成
   world3d.wgsl                Route B 掌机串流版 3D 着色器
   fft.wgsl / ocean.wgsl / surface.wgsl / foam.wgsl / opaque.wgsl / wave.comp   原始海洋引擎着色器
 stellar/
-  desktop_app.py              桌面主程序（GLFW-GL / WGPU 双呈现 + 3D游泳/变焦 + Ctrl+H 帮助 + Hyprland 失焦恢复 + 热键）
+  desktop_app.py              桌面主程序（GLFW-GL / WGPU 双呈现 + 3D游泳/变焦 + Esc 帮助 + Hyprland 失焦恢复 + 热键）
   desktop_renderer.py         桌面 6-Pass 高精渲染器（静态分块合批 + 双缓冲流水线回读 + 透明气泡管线 + 海岸地形）
   subdiv.py                   纯 NumPy Loop 细分曲面引擎（带折痕边保护）
   assets_hq.py                M4 高精实体 3D 椰树/芭蕉/榕树/剑蕨 + 1280面折痕礁石 + 4种珊瑚 + 5种解剖级鱼群 + 建筑/武器/钓竿
@@ -148,7 +154,7 @@ stellar/
   character.py                15 部件关节渔夫/潜水员动画、人物中心变焦与平滑第一/三人称相机
   nurbs.py                    纯 NumPy Cox-de Boor NURBS 曲面建模与实时编辑
   scene.py / objio.py / raster.py   基础网格体素、OBJ/MTL I/O、CPU 光栅器
-  overlay.py / menu.py / keyboard.py   精简 HUD / Ctrl+H 帮助 / 8页菜单 / QTE 绘制（Arch 中文字体适配）
+  overlay.py / menu.py / keyboard.py   精简 HUD / Esc 帮助 / 8页菜单 / QTE 绘制（Arch 中文字体适配）
   gpu_renderer.py / stream_host.py     Route B 掌机串流渲染与宿主
   handheld.py / coast.py / input.py    Route A 掌机 CPU 运行入口与手柄驱动
   mesh.py / waves.py / spectrum.py / simulation.py / renderer.py / config.py / platform.py  底层海洋模块
@@ -205,7 +211,7 @@ PYTHONPATH=. .venv/bin/python -m unittest \
 - [ ] **课程最终提交物准备**（见 [assign_requirement.md](file:///home/520zyp/programs_mine/graph_project/StellarFishery/docs/assign_requirement.md) 第 4 节）：
   1. 开源 GitHub 仓库整理 + `README` 启动与交互说明；
   2. 系统设计说明文档（可直接基于本交接文档第 3、6 节整理成正式报告）；
-  3. 录制 5 分钟答辩演示视频（配合 `F1–F10` 与 `Ctrl+H` 展示光学水面、动态湿沙、粉质干沙、3D 热带植被、水下斑驳光影与交织沙浪、Loop 细分线框、NURBS 编辑、8 页菜单与 *How to Fish* 完整玩法）；
+  3. 录制 5 分钟答辩演示视频（配合 `2–9`、`0` 与 `Esc` 展示光学水面、动态湿沙、粉质干沙、3D 热带植被、水下斑驳光影与交织沙浪、Loop 细分线框、NURBS 编辑、8 页菜单与 *How to Fish* 完整玩法）；
   4. 整理与 AI 协同开发的交互记录。
 
 ---

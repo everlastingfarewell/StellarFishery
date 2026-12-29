@@ -84,15 +84,15 @@ class GameAndCollisionTests(unittest.TestCase):
             game.step(0.03, 1.0 + i * 0.03, 1.0 + i * 0.03)
         self.assertGreaterEqual(game.raw_fish["silverside"], 1)
 
-        # Give 2 silversides -> cook grilled_silver -> deliver starter mission!
+        # Give 2 silversides -> cook grilled_silver -> sell at the recipe price.
         game.raw_fish["silverside"] = 2
         cooked = game.cook_recipe("grilled_silver", 2.0)
         self.assertEqual(cooked, "烤银汉鱼")
         self.assertEqual(game.cooked["grilled_silver"], 1)
         coins_before = game.coins
         self.assertTrue(game.deliver_or_sell(2.5))
-        self.assertEqual(game.coins, coins_before + 60)
-        self.assertEqual(game.completed_missions, 1)
+        self.assertEqual(game.coins, coins_before + 45)
+        self.assertEqual(game.cooked["grilled_silver"], 0)
 
         # Unlock Scattergun once we have >= 80 coins
         self.assertTrue(game.unlock_weapon("scatter", 3.0))

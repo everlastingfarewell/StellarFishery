@@ -96,7 +96,8 @@ def draw(menu, width, height, hud, force=False, game_hud="", crosshair=False):
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     painter = ImageDraw.Draw(image)
     margin = int(width * 0.03)
-    _hud(painter, hud, margin, height)
+    if hud:
+        _hud(painter, hud, margin, height)
     if game_hud:
         _game_hud(painter, game_hud, width, margin, height)
     if crosshair and not menu.open:
@@ -122,13 +123,13 @@ def apply(image, layer):
 def _hud(painter, hud, margin, height):
     title = font(max(14, height // 46))
     box = painter.textbbox((0, 0), hud, font=title)
-    painter.rounded_rectangle((margin, margin, margin + box[2] + 24, margin + box[3] + 20),
-                              radius=10, fill=(0, 0, 0, 145))
+    painter.rectangle((margin, margin, margin + box[2] + 24, margin + box[3] + 20),
+                              fill=(0, 0, 0, 145))
     painter.text((margin + 12, margin + 8), hud, font=title, fill=(240, 245, 240, 255))
 
 
 def _game_hud(painter, game_hud, width, margin, height):
-    """Compact How-to-Fish status bar on top-right (weapon, ammo, coins, mission)."""
+    """Compact How-to-Fish status bar on top-right (weapon, ammo, coins, inventory)."""
     f = font(max(13, height // 48))
     lines = game_hud.split("\n")
     max_w = 0
@@ -142,7 +143,7 @@ def _game_hud(painter, game_hud, width, margin, height):
     x0 = max(margin, x1 - max_w - pad_x * 2)
     y0 = margin
     y1 = y0 + line_h * len(lines) + pad_y * 2
-    painter.rounded_rectangle((x0, y0, x1, y1), radius=10, fill=(8, 20, 28, 165),
+    painter.rectangle((x0, y0, x1, y1), fill=(8, 20, 28, 165),
                               outline=(100, 200, 210, 160), width=1)
     for i, ln in enumerate(lines):
         col = (255, 232, 145, 255) if i == 0 else (180, 235, 235, 255)
@@ -173,7 +174,7 @@ def _toast(painter, message, width, height, margin):
     x1 = min(width - margin, x0 + text_w + pad_x * 2)
     y1 = height - margin
     y0 = y1 - text_h - pad_y * 2
-    painter.rounded_rectangle((x0, y0, x1, y1), radius=12, fill=(10, 18, 26, 210),
+    painter.rectangle((x0, y0, x1, y1), fill=(10, 18, 26, 210),
                               outline=(120, 210, 215, 210), width=2)
     painter.text((x0 + pad_x, y0 + pad_y - box[1]), message, font=hint,
                  fill=(255, 224, 130, 255))
@@ -399,84 +400,77 @@ def draw_fishing_qte(fishing, species_name, width, height, desktop=False):
 
 
 def draw_help_modal(width, height, status_text=""):
-    """Draw a sleek frosted-glass centered Help modal (paired with GPU backdrop blur)."""
-    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    painter = ImageDraw.Draw(image)
+    """Draw the desktop control guide on a single chamfered blue panel."""
+    image = Image.new("RGBA", (width, height))
+    panel = Image.new("RGBA", (1000, 508))
+    painter = ImageDraw.Draw(panel)
 
-    panel_w = min(int(width * 0.88), 1080)
-    panel_h = min(int(height * 0.82), 570)
-    x0 = (width - panel_w) // 2
-    y0 = (height - panel_h) // 2
-    x1, y1 = x0 + panel_w, y0 + panel_h
+    # Stepped crest and cut corners, with flat inset borders instead of a shadow.
+    outline = (
+        (8, 78), (26, 59), (290, 59), (316, 24), (361, 8),
+        (639, 8), (684, 24), (710, 59), (974, 59), (992, 78),
+        (992, 466), (966, 492), (723, 492), (707, 502), (293, 502),
+        (277, 492), (34, 492), (8, 466),
+    )
+    painter.polygon(outline, fill="#415e9e", outline="#142746", width=4)
+    painter.line(((25, 83), (35, 72), (299, 72), (328, 34), (368, 20),
+                  (632, 20), (672, 34), (701, 72), (965, 72), (975, 83)),
+                 fill="#91b1ed", width=3)
+    painter.polygon(
+        ((26, 96), (40, 82), (961, 82), (974, 96), (974, 459),
+         (958, 475), (42, 475), (26, 459)),
+        fill="#223c6a", outline="#192e54", width=3,
+    )
+    painter.line(((46, 87), (954, 87)), fill="#748fc8", width=2)
+    painter.text((500, 49), "操作说明", font=font(31), fill="#ffda82", anchor="mm")
 
-    # Subtle translucent glass card (actual background blur is done on GPU in Pass 5!)
-    painter.rounded_rectangle((x0, y0, x1, y1), radius=18, fill=(10, 20, 30, 188),
-                              outline=(125, 220, 232, 195), width=2)
-    painter.rounded_rectangle((x0 + 2, y0 + 2, x1 - 2, y1 - 2), radius=16,
-                              outline=(255, 255, 255, 28), width=1)
+    movement = (
+        ("WASD / Shift", "移动、游泳 / 加速"),
+        ("Space", "跳跃 / 踩水上浮"),
+        ("右键拖动 / 滚轮", "转动视角 / 缩放视距"),
+        ("V / Tab", "切换第一、第三人称"),
+        ("Ctrl+1–4", "切换钓竿或其他工具"),
+        ("左键", "抛竿、拉杆或使用工具"),
+        ("左键、S / W", "钓鱼时收线 / 放线"),
+        ("F", "与营地设施互动"),
+        ("M / Enter", "打开建模与场景菜单"),
+        ("K / 中键", "在前方水面激起波纹"),
+    )
+    showcase = (
+        ("2", "切换海况频谱"),
+        ("3", "切换 Loop 细分等级"),
+        ("4", "开关 SSAO 环境光遮蔽"),
+        ("5", "开关双级联 CSM 阴影"),
+        ("6", "轮换反射、焦散、泡沫对比"),
+        ("7", "传送至栈桥、营地或不同海深带"),
+        ("8", "保存无菜单截图"),
+        ("9", "开关线框视图"),
+        ("0", "开关帧率、时间和海况"),
+    )
+    heading_font, entry_font = font(20), font(17)
+    for x, key_width, heading, entries in (
+        (57, 171, "移动与互动", movement),
+        (533, 77, "画面与演示", showcase),
+    ):
+        painter.text((x, 108), heading, font=heading_font, fill="#ffda82", anchor="lt")
+        for row, (key, description) in enumerate(entries):
+            y = 151 + row * 27
+            painter.text((x, y), key, font=entry_font, fill="#abc8ff", anchor="lm")
+            painter.text((x + key_width, y), description, font=entry_font, fill="#f3f6ff", anchor="lm")
 
-    title_f = font(max(18, min(24, height // 32)))
-    sec_f = font(max(14, min(17, height // 44)))
-    key_f = font(max(12, min(14, height // 54)))
-    desc_f = font(max(12, min(14, height // 52)))
-
-    # Header bar
-    painter.text((x0 + 28, y0 + 20), "StellarFishery 操作与答辩演示帮助", font=title_f, fill=(225, 248, 252, 255))
-    close_txt = "Ctrl+H / Esc 关闭"
-    cb = painter.textbbox((0, 0), close_txt, font=key_f)
-    cw, ch = cb[2] - cb[0], cb[3] - cb[1]
-    painter.rounded_rectangle((x1 - cw - 48, y0 + 20, x1 - 24, y0 + 20 + ch + 14),
-                              radius=8, fill=(28, 62, 74, 205), outline=(110, 205, 215, 165), width=1)
-    painter.text((x1 - cw - 36, y0 + 26 - cb[1]), close_txt, font=key_f, fill=(205, 244, 248, 255))
-    painter.line((x0 + 24, y0 + 62, x1 - 24, y0 + 62), fill=(110, 195, 210, 85), width=1)
-
-    left_items = [
-        ("WASD / Shift", "行走 / 水中按视角 3D 游泳与下潜"),
-        ("Space", "陆地跳跃 / 水中踩水上浮"),
-        ("右键拖 / 滚轮", "旋转视角 / 人物视距缩放 (一↔三人称平滑切换)"),
-        ("V / Tab", "切换第一 / 第三人称（含 3D 游泳朝向）"),
-        ("Ctrl+1–4 / 左键", "切换海钓竿·鱼枪 / 抛竿·拉杆·射击"),
-        ("左键·S / W", "钓鱼 QTE 拉杆收线 / 放线卸力"),
-        ("F", "营地互动（开门 / 烹饪 / 补弹 / 交任务）"),
-        ("M / Enter", "打开 8 页课程基础功能菜单（建模等）"),
-    ]
-    right_items = [
-        ("1", "切换时段光照（晴空 / 上午 / 日落 / 逆光）"),
-        ("2", "切换 64×64 FFT 海况频谱（平镜 → 风浪）"),
-        ("3", "切换自研 Loop 细分曲面等级（L0 / L1 / L2）"),
-        ("4", "开关半分辨率 SSAO 环境光遮蔽"),
-        ("5", "开关双级联 CSM 实时软阴影"),
-        ("6", "水面光学对比（全效 / 关SSR / 关焦散 / 关泡沫）"),
-        ("7", "一键传送（海岸栈桥 / 渔场营地 / 水下珊瑚礁）"),
-        ("8", "保存无菜单高清截图（shots/desktop-NNN.png）"),
-        ("9 / F10", "通用线框视图（Clipmap·细分）/ 隐藏 HUD"),
-        ("K / 中键", "前方水面投放 2D Wave PDE 冲击波纹"),
-    ]
-
-    mid_x = x0 + int(panel_w * 0.50)
-    painter.line((mid_x, y0 + 76, mid_x, y1 - 54), fill=(110, 195, 210, 65), width=1)
-
-    def draw_col(col_x, key_col_w, heading, items):
-        painter.text((col_x, y0 + 76), heading, font=sec_f, fill=(255, 224, 138, 255))
-        avail_h = max(200, (y1 - 58) - (y0 + 112))
-        row_h = min(40, avail_h // max(len(items), 1))
-        for idx, (k_txt, desc) in enumerate(items):
-            ry = y0 + 110 + idx * row_h
-            kb = painter.textbbox((0, 0), k_txt, font=key_f)
-            kw, kh = kb[2] - kb[0], kb[3] - kb[1]
-            pill_w = min(key_col_w - 10, kw + 16)
-            painter.rounded_rectangle((col_x, ry + 1, col_x + pill_w, ry + kh + 11),
-                                      radius=6, fill=(24, 52, 66, 210), outline=(105, 195, 210, 145), width=1)
-            painter.text((col_x + 8, ry + 6 - kb[1]), k_txt, font=key_f, fill=(165, 242, 248, 255))
-            painter.text((col_x + key_col_w, ry + 5), desc, font=desc_f, fill=(224, 238, 242, 245))
-
-    draw_col(x0 + 26, min(134, int(panel_w * 0.13)), "漫游、游泳与捕鱼交互", left_items)
-    draw_col(mid_x + 22, min(98, int(panel_w * 0.095)), "图形学演示热键（数字键）", right_items)
-
-    # Footer live status bar inside modal
-    painter.line((x0 + 24, y1 - 46, x1 - 24, y1 - 46), fill=(110, 195, 210, 75), width=1)
+    painter.line(((500, 108), (500, 408)), fill="#506fa5", width=1)
+    painter.line(((57, 423), (943, 423)), fill="#6687bc", width=1)
+    painter.text((943, 448), "Esc 关闭", font=font(17), fill="#ffda82", anchor="rm")
     if status_text:
-        painter.text((x0 + 28, y1 - 34), status_text, font=key_f, fill=(165, 220, 228, 240))
+        status_font = font(14)
+        while painter.textlength(status_text, font=status_font) > 760:
+            status_text = status_text[:-2] + "…"
+        painter.text((57, 448), status_text, font=status_font, fill="#c0d3f2", anchor="lm")
+
+    scale = min(width * 0.93 / panel.width, height * 0.90 / panel.height, 1.15)
+    size = (max(1, round(panel.width * scale)), max(1, round(panel.height * scale)))
+    panel = panel.resize(size, Image.Resampling.LANCZOS)
+    image.paste(panel, ((width - panel.width) // 2, (height - panel.height) // 2))
     return image
 
 

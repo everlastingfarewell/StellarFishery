@@ -31,7 +31,8 @@ struct FrameUniforms {
     bath_rect: vec4<f32>,         // x = x0, y = z0, z = 1/span_x, w = 1/span_z
     bath_meta: vec4<f32>,         // x = w, y = h, z = swell_amp, w = wind_factor
     clip_center: vec4<f32>,       // x = cx, y = cz, z = csm_split, w = exposure
-    ui_fx: vec4<f32>,             // x = modal backdrop blur (0..1), yzw = reserved
+    ui_fx: vec4<f32>,             // x = backdrop blur, y = daylight, z = moon active
+    celestial: vec4<f32>,         // xyz = linear light RGB, w = mean water level
 };
 
 struct ObjectUniforms {
@@ -162,11 +163,12 @@ fn eval_swash(xz: vec2<f32>, t: f32) -> vec3<f32> {
     let bay_bend = xz.y * 0.022 + 0.16 * sin(xz.y * 0.14 + 0.5) + 0.08 * cos(xz.y * 0.31 - 0.4) - xz.x * 0.028;
     let p1 = swash_pulse(t * 0.165 + bay_bend);
     let p2 = swash_pulse(t * 0.102 - bay_bend * 0.65 + 0.37);
-    let lift = 0.02 + p1.x * 0.21 + p2.x * 0.17;
+    let tide = frame.celestial.w;
+    let lift = tide + 0.02 + p1.x * 0.21 + p2.x * 0.17;
     let rush = clamp(p1.y * 0.80 + p2.y * 0.65, 0.0, 1.0);
     let p1_prev = swash_pulse(t * 0.165 - 0.24 + bay_bend).x;
     let p2_prev = swash_pulse(t * 0.102 - 0.18 - bay_bend * 0.65 + 0.37).x;
-    let wet_env = max(lift + 0.05, 0.22 + max(p1.x, p1_prev * 0.90) * 0.14 + max(p2.x, p2_prev * 0.94) * 0.14);
+    let wet_env = max(lift + 0.05, tide + 0.22 + max(p1.x, p1_prev * 0.90) * 0.14 + max(p2.x, p2_prev * 0.94) * 0.14);
     return vec3<f32>(lift, rush, wet_env);
 }
 
@@ -253,9 +255,15 @@ fn smooth_caustic_layer(p: vec2<f32>, t: f32, core_w: f32, halo_w: f32) -> vec2<
 }
 
 fn apply_wind_sway(local_pos: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
+    let kind = i32(round(obj.flags.z));
+    if (kind == 8 || kind == 9) {
+        let phase = obj.flags.w * 0.96 + dot(world_pos.xz, vec2<f32>(0.23, 0.31));
+        let rise = select(0.0, obj.pbr_tex.w, kind == 9);
+        return world_pos + vec3<f32>(sin(phase) * 0.52, rise + sin(phase * 0.83) * 0.20, cos(phase) * 0.32);
+    }
     // Organic species-aware marine motion for fish, stingrays & moon jellyfish (mat_kind == 4)
-    if (i32(round(obj.flags.z)) == 4) {
-        let t = frame.eye_time.w;
+    if (kind == 4) {
+        let t = obj.flags.w;
         let sp_id = i32(round(obj.pbr_tex.w));
         let seed_ph = world_pos.x * 0.7 + world_pos.z * 0.5;
         if (sp_id == 4) {
@@ -351,48 +359,6 @@ fn sky_vs(@builtin(vertex_index) vid: u32) -> SkyOut {
     return out;
 }
 
-fn physical_sky_color(rd: vec3<f32>) -> vec3<f32> {
-    let sun = normalize(frame.sun_dir_int.xyz);
-    let sun_elev = clamp(sun.y, 0.0, 1.0);
-    let up = clamp(rd.y, 0.0, 1.0);
-    let sunset = clamp(1.0 - sun_elev * 1.55, 0.0, 1.0);
-
-    // Rayleigh zenith-to-horizon gradient (linear HDR values)
-    let day_zenith = vec3<f32>(0.06, 0.24, 0.68);
-    let day_horizon = vec3<f32>(0.42, 0.68, 0.86);
-    let set_zenith = vec3<f32>(0.05, 0.09, 0.28);
-    let set_horizon = vec3<f32>(0.96, 0.34, 0.10);
-    let zenith = mix(day_zenith, set_zenith, sunset);
-    let horizon = mix(day_horizon, set_horizon, sunset);
-    var col = mix(horizon, zenith, pow(up, 0.50));
-
-    // Mie forward scattering around the sun + crisp realistic solar disc
-    let sdot = max(dot(rd, sun), 0.0);
-    let mie_col = mix(vec3<f32>(1.0, 0.90, 0.72), vec3<f32>(1.0, 0.38, 0.08), sunset);
-    col += mie_col * (pow(sdot, 9.0) * 0.34 + pow(sdot, 96.0) * 0.90);
-    let disc = smoothstep(0.9991, 0.9997, sdot);
-    col += mix(vec3<f32>(4.8, 4.4, 3.6), vec3<f32>(5.5, 2.2, 0.65), sunset) * disc;
-
-    // Soft sunlit tropical cumulus clouds
-    if (rd.y > 0.025) {
-        let cu = rd.xz / (rd.y + 0.14) * 1.05 + vec2<f32>(frame.eye_time.w * 0.012, frame.eye_time.w * 0.004);
-        let n1 = fbm2(cu * 1.6);
-        let n2 = fbm2(cu * 3.2 + vec2<f32>(4.2, 1.9));
-        let density = smoothstep(0.48, 0.78, n1 * 0.68 + n2 * 0.32) * smoothstep(0.025, 0.18, rd.y);
-        let silver = pow(sdot, 6.0) * 0.45;
-        let cloud_lit = mix(vec3<f32>(0.95, 0.97, 1.0), vec3<f32>(1.15, 0.66, 0.38), sunset) * (1.0 + silver);
-        let cloud_shad = mix(vec3<f32>(0.42, 0.54, 0.68), vec3<f32>(0.42, 0.25, 0.32), sunset);
-        let ccol = mix(cloud_shad, cloud_lit, clamp(0.45 + 0.55 * n2, 0.0, 1.0));
-        col = mix(col, ccol, density * 0.78);
-    }
-
-    // Subtle below-horizon marine bounce
-    if (rd.y < 0.0) {
-        let deep_haze = mix(vec3<f32>(0.04, 0.14, 0.22), vec3<f32>(0.18, 0.12, 0.14), sunset);
-        col = mix(horizon * 0.75, deep_haze, smoothstep(0.0, -0.35, rd.y));
-    }
-    return col;
-}
 
 @fragment
 fn sky_fs(in: SkyOut) -> GBufferOut {
@@ -402,11 +368,12 @@ fn sky_fs(in: SkyOut) -> GBufferOut {
 
     var col: vec3<f32>;
     if (frame.cam_fwd.w > 0.5) {
-        let depth_t = clamp(-frame.eye_time.y / 28.0, 0.0, 1.0);
+        let depth_t = 1.0 - exp(min(frame.eye_time.y - frame.celestial.w, 0.0) * 0.049);
         let deep = vec3<f32>(0.012, 0.085, 0.135) * (1.0 - depth_t * 0.65);
         let up_glow = vec3<f32>(0.06, 0.34, 0.40) * pow(clamp(rd.y * 0.5 + 0.5, 0.0, 1.0), 1.6);
         let sdot = max(dot(rd, normalize(frame.sun_dir_int.xyz)), 0.0);
-        col = deep + up_glow + vec3<f32>(0.18, 0.45, 0.48) * pow(sdot, 10.0) * (1.0 - depth_t * 0.7);
+        col = (deep + up_glow + vec3<f32>(0.18, 0.45, 0.48) * pow(sdot, 10.0) * frame.sun_dir_int.w)
+              * (1.0 - depth_t * 0.96) * mix(0.09, 1.0, frame.ui_fx.y);
     } else {
         col = physical_sky_color(rd);
     }
@@ -604,7 +571,7 @@ fn evaluate_terrain_material(world_pos: vec3<f32>, base_n: vec3<f32>, view_dir: 
     let damp_band = (1.0 - smoothstep(wet_edge + 0.08, wet_edge + 0.42, y)) * (1.0 - mirror_wet * 0.65);
     let dry_factor = clamp(1.0 - mirror_wet * 0.92 - damp_band * 0.42, 0.0, 1.0);
     let sand_zone = (1.0 - smoothstep(1.65, 2.55, y)) * smoothstep(-0.12, 0.18, y);
-    let sub_t = smoothstep(0.06, -0.26, y);
+    let sub_t = 1.0 - smoothstep(-0.26, 0.06, y - frame.celestial.w);
 
     // 2. Soft Pillow-Like Dry Beach Hollows (warm sunlit soft sand scoops, NEVER cold stone pits!)
     let dimple_fade = (1.0 - smoothstep(14.0, 44.0, dist)) * sand_zone;
@@ -712,8 +679,17 @@ fn evaluate_terrain_material(world_pos: vec3<f32>, base_n: vec3<f32>, view_dir: 
     let sb_trough_col = vec3<f32>(0.45, 0.39, 0.26);
     var seabed_sand = mix(sb_trough_col, sb_crest_col, sb_crest);
     let deep_seagrass = mix(vec3<f32>(0.26, 0.34, 0.24), vec3<f32>(0.11, 0.21, 0.17), macro_n);
-    seabed_sand = mix(seabed_sand, deep_seagrass, smoothstep(-1.4, -7.2, y) * (0.40 + 0.60 * macro_n));
+    let shelf_cover = smoothstep(-0.8, -4.0, y) * (1.0 - smoothstep(8.0, 12.0, -y));
+    seabed_sand = mix(seabed_sand, deep_seagrass, shelf_cover * (0.40 + 0.60 * macro_n));
+    let slope_silt = mix(vec3<f32>(0.30, 0.33, 0.35), vec3<f32>(0.19, 0.21, 0.24), macro_n);
+    seabed_sand = mix(seabed_sand, slope_silt, smoothstep(8.0, 24.0, -y));
     sand_col = mix(sand_col, seabed_sand, sub_t);
+    let inlet = max(exp(-pow((xz.y + 227.0) / 18.0, 2.0)),
+                    max(exp(-pow((xz.y - 74.0) / 16.0, 2.0)), exp(-pow((xz.y - 233.0) / 21.0, 2.0))));
+    let tidal_flat = (1.0 - smoothstep(0.14, 0.58, abs(y)))
+                   * max(inlet, smoothstep(0.42, 0.72, value_noise(vec2<f32>(xz.y * 0.069, 0.42))));
+    let tidal_mud = mix(vec3<f32>(0.38, 0.31, 0.24), vec3<f32>(0.50, 0.41, 0.31), fine_n);
+    sand_col = mix(sand_col, tidal_mud, tidal_flat * 0.75);
 
     // Warm golden-ochre bounced hollow tint (soft sand hollows glow warm honey-gold inside, never cold grey!)
     let warm_hollow = mix(vec3<f32>(0.84, 0.72, 0.54), vec3<f32>(1.0), cavity_ao);
@@ -903,7 +879,7 @@ fn eval_crafted_wood(world_pos: vec3<f32>, n_in: vec3<f32>, dist: f32,
 
     // Satin latewood vs matte earlywood + rich dark glossy tide-wet pilings near water!
     var rough = mix(clamp(rough_in + 0.08, 0.38, 0.92), clamp(rough_in - 0.16, 0.30, 0.74), latewood * grain_fade);
-    let wet_wood = 1.0 - smoothstep(-0.04, 0.56, world_pos.y);
+    let wet_wood = 1.0 - smoothstep(-0.04, 0.56, world_pos.y - frame.celestial.w);
     col *= mix(1.0, 0.42, wet_wood);
     rough = mix(rough, 0.18, wet_wood);
     return SurfProps(col, n, 0.0, rough, 0.0, 0.0, 0.0);
@@ -1032,7 +1008,7 @@ fn eval_hq_rock(world_pos: vec3<f32>, n_in: vec3<f32>, view_dir: vec3<f32>, sun_
     col *= grain_mod;
 
     // Wet glossy dark basalt tide zone + sea moss + dry coastal lichen
-    let wet_rock = 1.0 - smoothstep(-0.08, 0.78, world_pos.y);
+    let wet_rock = 1.0 - smoothstep(-0.08, 0.78, world_pos.y - frame.celestial.w);
     let moss = smoothstep(0.45, -0.35, world_pos.y) * smoothstep(0.28, 0.82, n_in.y) * smoothstep(0.32, 0.72, mid_r);
     let lichen = smoothstep(0.85, 2.3, world_pos.y) * smoothstep(0.55, 0.90, n_in.y) * smoothstep(0.50, 0.78, macro_r);
     col = mix(col, vec3<f32>(0.055, 0.155, 0.068), moss * 0.68);
@@ -1130,16 +1106,115 @@ fn eval_3d_botanical_leaf(world_pos: vec3<f32>, uv: vec2<f32>, n_in: vec3<f32>, 
     return SurfProps(col, n_canopy, 0.0, rough, 0.0, 0.0, 0.0);
 }
 
+// Offset each mark from the grid. Keep it inside its cell to avoid cut edges.
+fn pigment(uv: vec2<f32>) -> f32 {
+    let jitter = hash33(vec3<f32>(floor(uv), 1.0));
+    let d = length(fract(uv)-.5+(jitter.xy-.5)*.43);
+    return (1.0 - smoothstep(.11, .25, d)) * smoothstep(.21,.58,jitter.z);
+}
+
+// Local coordinates survive batching and swimming. The U islands correspond to
+// habitat_geometry.Surface. Filter small markings as their pixel footprint grows.
+fn eval_habitat(coords: vec2<f32>, world_pos: vec3<f32>, base: vec3<f32>, normal: vec3<f32>, view: vec3<f32>,
+                 footprint: vec2<f32>, emission: f32) -> SurfProps {
+    let part = i32(floor(coords.x * .5 + .25));
+    let uv = vec2<f32>(coords.x - f32(part) * 2.0, coords.y);
+    let u = uv.x;
+    let v = uv.y;
+    let fine = 1.0 - smoothstep(.007, .032, max(footprint.x, footprint.y));
+    let grain = value_noise(vec2<f32>(uv.x * 59.0 + uv.y*19.0, uv.y * 43.0 - uv.x*26.0)) - .5;
+    let cloud = value_noise(uv * vec2<f32>(9.0, 6.0) + grain * .24 * fine);
+    var col = base;
+    var rough = .41;
+    var metal = .0;
+    var n = normal;
+    if (part == 1) {
+        // Concentric iris and pupil on the outward hemisphere of each eye.
+        let iris = smoothstep(.67, .705, u) * (1.0 - smoothstep(.883, .902, u));
+        col = mix(vec3<f32>(.004, .008, .014), base * (.85 + .15*sin(167.0*u)), iris);
+        col += vec3<f32>(.77, .91, 1.0) * smoothstep(.978, .998, dot(n,
+               safe_normalize3(view + vec3<f32>(.18, .34, .06), view)));
+        rough = .09;
+    } else if (part == 2 || part == 10) {
+        // Thin membrane or blade. Light both faces and preserve the folded silhouette.
+        n = select(-n, n, dot(n, view) >= 0.0);
+        let ribs = pow(.5 + .5*cos(u*69.115), 4.0) * (1.0-smoothstep(.02, .074, footprint.x));
+        if (part == 2) {
+            col *= (.74 + .42*ribs + .24*v);
+            col *= 1.0 - .48*smoothstep(.74, .84, v);
+            col = mix(col, vec3<f32>(.94, .785, .52), .65*smoothstep(.937, .998, v));
+        } else {
+            let vein = 1.0-smoothstep(.009, .047, abs(u-.5));
+            col *= (.45 + .79*v) * (.87 + .19*cloud + .21*ribs + .44*vein);
+            col += vec3<f32>(.081, .052, .002) * smoothstep(.80, 1.0, v);
+        }
+    } else if (part == 3 || part == 4 || part == 12) {
+        let p = uv * vec2<f32>(49.0, 19.0);
+        let q = fract(p + vec2<f32>(.5 * (floor(p.y) % 2.0), 0.0)) - .5;
+        let scale = smoothstep(.38, .52, length(q));
+        col *= (1.0 + fine*(.20*grain-.17*scale)) * (.8+.41*cloud);
+        if (part == 3) {
+            col = mix(col, vec3<f32>(.72, .79, .82), .85*(1.0-smoothstep(.16, .58, v)));
+            col *= 1.0 - .72*smoothstep(.52, .96, v);
+            metal = .28;
+        } else if (part == 4) {
+            col *= 1.0-.55*smoothstep(.53, .87, v)*smoothstep(.4, .93, sin(39.0*u+cloud*2.0));
+            // The grounded mudskipper's blunt face needs marks around the snout too.
+            let cells = world_pos * 42.0;
+            let offset = (hash33(floor(cells)) - .5)*.44;
+            let spots = 1.0-smoothstep(.16, .245, length(fract(cells)-.5+offset));
+            col = mix(col, vec3<f32>(.075, .69, .83), spots*fine*smoothstep(.22,.43,v));
+        } else {
+            col = base * (.81 + .32*cloud + .33*grain*fine);
+            col += vec3<f32>(.042, .05, .084)*pow(1.0-clamp(dot(n,view), 0.0, 1.0), 2.0);
+        }
+        rough = .29;
+    } else if (part == 5 || part == 6 || part == 7 || part == 9) {
+        col *= .7 + .48*cloud + grain*fine*.46;
+        if (part == 5) {
+            col *= .53 + .73*smoothstep(.22, .63, cloud+grain*.29);
+            let freckle = pigment(uv*vec2<f32>(14, 8));
+            col = mix(col, vec3<f32>(.73,.578,.34), smoothstep(.08,.45,freckle)*fine);
+            col *= 1.0-.80*smoothstep(.52,.84,freckle)*fine;
+        } else if (part == 6) {
+            col = mix(col, vec3<f32>(.98,.66,.52), .65*(1.0-smoothstep(.24,.67,v)));
+            col *= 1.0-.69*pigment(uv*vec2<f32>(33, 12))*fine;
+        } else if (part == 9) {
+            col = mix(col, vec3<f32>(1.0,.77,.45), pigment(uv*55.0)*fine);
+            rough = .69;
+        }
+    } else if (part == 8) {
+        let rings = sin(138.0 * (u - .28*(v-.5)*(v-.5)));
+        col *= (.96 + .27*rings*fine + grain*.25*fine);
+        col = mix(col, vec3<f32>(.31,.196,.083), smoothstep(.58,.98,u));
+        col += vec3<f32>(.046, .056, .138) * (1.0-abs(dot(n,view)));
+        rough = .22;
+        metal = .28;
+    } else if (part == 11) {
+        col *= .41 + .66*sin(3.14159*v) + .21*smoothstep(.82,1.0,v);
+    } else if (part == 13) {
+        col *= .58 + .7*v;
+        col = mix(col, vec3<f32>(1.0,.72,.47), smoothstep(.74,.96,v));
+        rough = .30;
+    } else if (part == 14) {
+        col *= (.72 + .18*cos(u*37.699) + .14*cos(u*113.097)*fine + .21*cloud);
+        col *= 1.0 - .8*smoothstep(.67,.96,v);
+        rough = .7;
+    }
+    return SurfProps(col, n, metal, rough, emission, .0, .0);
+}
+
 @fragment
 fn opaque_fs(in: OpaqueOut, @builtin(front_facing) is_front: bool) -> GBufferOut {
     let sun_dir = safe_normalize3(frame.sun_dir_int.xyz, vec3<f32>(0.42, 0.78, -0.46));
-    let sun_int = frame.sun_dir_int.w;
+    let sun_int = frame.celestial.rgb * frame.sun_dir_int.w;
     let view_vec = frame.eye_time.xyz - in.world_pos;
     let dist = length(view_vec);
     let view_dir = view_vec / max(dist, 1e-4);
 
     var n = safe_normalize3(in.world_nrm, vec3<f32>(0.0, 1.0, 0.0));
     let mat_kind = i32(round(obj.flags.z));
+    let uv_footprint = fwidth(in.uv);
     if (mat_kind == 5 && !is_front) {
         n = -n;
     }
@@ -1151,14 +1226,16 @@ fn opaque_fs(in: OpaqueOut, @builtin(front_facing) is_front: bool) -> GBufferOut
         // Convert authored sRGB material color to linear HDR space
         var base = pow(clamp(obj.color_emissive.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
         // Skip generic checker/stripe multiplier on foliage (1), rock (2), wood (3), fish (4), coral (6), & bark (7)!
-        if (mat_kind != 1 && mat_kind != 2 && mat_kind != 3 && mat_kind != 4 && mat_kind != 6 && mat_kind != 7) {
+        if (mat_kind == 0 || mat_kind == 5) {
             let pat = procedural_pattern(in.uv, in.world_pos, obj.pbr_tex.z, max(obj.pbr_tex.w, 1.0));
             base *= pat;
         }
         var rough = clamp(obj.pbr_tex.y, 0.06, 0.98);
         var metal = clamp(obj.pbr_tex.x, 0.0, 1.0);
 
-        if (mat_kind == 2) {
+        if (mat_kind >= 8 && mat_kind <= 10) {
+            surf = eval_habitat(in.uv, in.world_pos, base, n, view_dir, uv_footprint, obj.color_emissive.w);
+        } else if (mat_kind == 2) {
             surf = eval_hq_rock(in.world_pos, n, view_dir, sun_dir, dist, base, rough, metal);
             surf.emissive = obj.color_emissive.w;
         } else if (mat_kind == 3) {
@@ -1407,12 +1484,12 @@ fn opaque_fs(in: OpaqueOut, @builtin(front_facing) is_front: bool) -> GBufferOut
 
     // Sun color warms smoothly at lower elevations
     let sunset = clamp(1.0 - clamp(sun_dir.y, 0.0, 1.0) * 1.55, 0.0, 1.0);
-    let sun_col = mix(vec3<f32>(1.05, 0.99, 0.90), vec3<f32>(1.25, 0.62, 0.28), sunset) * sun_int * 1.55;
+    let sun_col = sun_int * 1.55;
 
     // Underwater Dappled Sun-Pool / Shadow-Pool Interweaving & Silky Refracted Caustics!
     var uw_caust = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-    if (in.world_pos.y < 0.06) {
-        uw_caust = fft_caustic_focus(in.world_pos.xz, max(0.0, -in.world_pos.y), sun_dir);
+    if (in.world_pos.y < frame.celestial.w + 0.06) {
+        uw_caust = fft_caustic_focus(in.world_pos.xz, max(0.0, frame.celestial.w - in.world_pos.y), sun_dir);
     }
 
     // Cook-Torrance GGX + Powdery Oren-Nayar Dry-Sand Soft Diffuse (kills stone-slab hardness!)
@@ -1469,7 +1546,7 @@ fn opaque_fs(in: OpaqueOut, @builtin(front_facing) is_front: bool) -> GBufferOut
     let refl_dir = reflect(-view_dir, N);
     let env_refl = physical_sky_color(refl_dir);
     let F_env = F0 + (max(vec3<f32>(1.0 - surf.roughness), F0) - F0) * pow(clamp(1.0 - ndv, 0.0001, 1.0), 5.0);
-    let amb_scale = max(frame.lamp_col_amb.w, 0.18);
+    let amb_scale = max(frame.lamp_col_amb.w, 0.04);
     let env_scale = select(mix(0.52, 0.05, surf.soft_sand), 0.14, is_foliage);
     let ibl = (1.0 - surf.metallic) * surf.albedo * hemi * amb_scale * 1.15
             + env_refl * F_env * (1.0 - surf.roughness * 0.78) * env_scale;
@@ -1480,19 +1557,29 @@ fn opaque_fs(in: OpaqueOut, @builtin(front_facing) is_front: bool) -> GBufferOut
     var color = direct + foliage_sss + point_lit + ibl + glint + surf.albedo * surf.emissive * 2.2;
 
     // Silky Dappled Underwater Caustics + Volumetric Sun-Shaft Marine Fog!
-    if (in.world_pos.y < 0.06) {
+    if (in.world_pos.y < frame.celestial.w + 0.06) {
         let up_mask = clamp(N.y * 0.72 + 0.36, 0.0, 1.0);
         // Apply cool-aqua ambient shadow tint in defocused troughs + luminous warm-cyan caustic ribbons!
         let uw_trough_tint = mix(vec3<f32>(0.76, 0.95, 1.06), vec3<f32>(1.04, 1.01, 0.94), clamp((uw_caust.w - 0.46) / 1.02, 0.0, 1.0));
         color = color * uw_trough_tint + surf.albedo * uw_caust.xyz * sun_col * up_mask * (0.30 + 0.70 * shadow) * 1.05;
 
+        let depth = max(0.0, frame.celestial.w - in.world_pos.y);
+        let depth_light = exp(-max(depth - 4.0, 0.0) * vec3<f32>(0.105, 0.065, 0.043));
+        let emission = surf.albedo * surf.emissive * 2.2;
+        color = (color - emission) * depth_light + emission;
+
         // When the camera itself is underwater, apply Beer-Lambert underwater fog + soft sunlit depth shafts!
         if (frame.cam_fwd.w > 0.5) {
+            let beam = smoothstep(0.73, 0.97, dot(-view_dir, frame.cam_fwd.xyz));
+            let diver_lamp = smoothstep(6.0, 15.0, frame.celestial.w - frame.eye_time.y) * beam
+                           * max(0.18, dot(N, view_dir)) / (1.0 + dist * dist * 0.06);
+            color += surf.albedo * vec3<f32>(0.56, 0.83, 0.94) * diver_lamp * 2.1;
             let trans = exp(-vec3<f32>(0.26, 0.088, 0.050) * dist);
-            let shaft = pow(max(dot(-view_dir, sun_dir), 0.0), 4.0) * 0.12;
+            let shaft = pow(max(dot(-view_dir, sun_dir), 0.0), 4.0) * 0.12 * frame.sun_dir_int.w;
             let uw_fog = (vec3<f32>(0.016, 0.135, 0.175) + vec3<f32>(0.06, 0.22, 0.24) * shaft)
                        * (0.52 + 0.48 * clamp(sun_dir.y, 0.1, 1.0));
-            color = mix(uw_fog, color, trans);
+            let fog_light = mix(0.09, 1.0, frame.ui_fx.y) * exp(-max(frame.celestial.w - frame.eye_time.y - 3.0, 0.0) * 0.062);
+            color = mix(uw_fog * fog_light, color, trans);
         }
     }
 
@@ -1520,7 +1607,7 @@ fn opaque_fs(in: OpaqueOut, @builtin(front_facing) is_front: bool) -> GBufferOut
 @fragment
 fn bubble_fs(in: OpaqueOut) -> @location(0) vec4<f32> {
     let sun_dir = safe_normalize3(frame.sun_dir_int.xyz, vec3<f32>(0.42, 0.78, -0.46));
-    let sun_int = frame.sun_dir_int.w;
+    let sun_int = frame.celestial.rgb * frame.sun_dir_int.w;
     let view_vec = frame.eye_time.xyz - in.world_pos;
     let dist = length(view_vec);
     let view_dir = view_vec / max(dist, 1e-4);
@@ -1547,7 +1634,7 @@ fn bubble_fs(in: OpaqueOut) -> @location(0) vec4<f32> {
         let glint = pow(max(ndh, 0.0001), 42.0) * 0.85;
         let dist_fade = 1.0 - smoothstep(8.0, 26.0, dist);
         let col = vec3<f32>(0.86, 0.94, 0.98) * (0.75 + 0.25 * max(dot(N, sun_dir), 0.0)) * sun_int
-                + vec3<f32>(1.1, 1.08, 1.0) * glint;
+                + vec3<f32>(1.1, 1.08, 1.0) * glint * sun_int;
         let alpha = clamp((0.18 + fresnel * 0.26 + glint * 0.24) * dist_fade, 0.0, 0.56);
         let safe_c = select(vec3<f32>(0.0), clamp(col, vec3<f32>(0.0), vec3<f32>(8.0)), all(col == col));
         return vec4<f32>(safe_c, alpha);

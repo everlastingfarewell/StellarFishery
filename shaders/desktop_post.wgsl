@@ -23,7 +23,8 @@ struct FrameUniforms {
     bath_rect: vec4<f32>,
     bath_meta: vec4<f32>,
     clip_center: vec4<f32>,       // w = exposure
-    ui_fx: vec4<f32>,             // x = frosted-glass backdrop blur (0..1), yzw = reserved
+    ui_fx: vec4<f32>,             // x = backdrop blur, y = daylight, z = moon active
+    celestial: vec4<f32>,         // xyz = linear light RGB, w = mean water level
 };
 
 struct FsOut {

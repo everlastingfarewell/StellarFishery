@@ -91,7 +91,7 @@ class SmoothCameraState:
     initialized: bool = False
 
     def update(self, player_cam, third_person, dt, bottom_fn, move_dx, move_dz,
-               aim_lock=False, move_dy=0.0, swim_input_pitch=None):
+               aim_lock=False, move_dy=0.0, swim_input_pitch=None, sea_level=0.0):
         dt = min(max(dt, 0.0), 0.1)
         move_dist = math.hypot(move_dx, move_dz)
         move_dist_3d = math.sqrt(move_dx * move_dx + move_dy * move_dy + move_dz * move_dz)
@@ -100,10 +100,10 @@ class SmoothCameraState:
 
         # Determine walk vs auto-swim vs dive based on actual water depth!
         ground = float(bottom_fn(player_cam.x, player_cam.z))
-        water_depth = -ground
-        if player_cam.height < -0.35:
+        water_depth = sea_level - ground
+        if player_cam.height < sea_level - 0.35:
             self.locomotion = "dive"
-        elif water_depth >= 0.55 and player_cam.height <= 1.25:
+        elif water_depth >= 0.55 and player_cam.height <= sea_level + 1.25:
             self.locomotion = "swim"
         else:
             self.locomotion = "walk"

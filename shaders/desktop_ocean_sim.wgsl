@@ -112,11 +112,12 @@ struct SimParams {
     dx_dt_c2_mass: vec4<f32>,       // x = dx (0.125), y = dt, z = courant^2, w = mass
     bath_origin_inv: vec4<f32>,     // xy = world min (x0, z0), zw = 1/span_x, 1/span_z
     bath_dims_pad: vec4<f32>,       // x = tex_w, y = tex_h, z = time, w = swell_amp
+    water: vec4<f32>,              // x = mean water level
 };
 
 struct ContactEvent {
     footprint: vec4<f32>,           // x, z, radius, recip_weight_sum
-    momentum_time: vec4<f32>,       // impulse xyz (N*s), start time
+    payload: vec4<f32>,             // impulse xyz or body base/top, w: 0 impulse, -1 footprint, -2 intertidal
 };
 
 // Wave state buffer: per cell vec4(h_cur, h_prev, flow_x, flow_z)
@@ -165,13 +166,13 @@ fn wave_step(@builtin(global_invocation_id) id: vec3<u32>) {
 
     for (var i: i32 = 0; i < count; i = i + 1) {
         let ev = contacts[i];
-        // Negative w marks a beach sand footprint stamp (handled by foam_step, not wave_step!)
-        if (ev.momentum_time.w < -0.5) {
+        // Non-impulse contacts are processed by foam_step.
+        if (ev.payload.w < -0.5) {
             continue;
         }
         let d = (world - ev.footprint.xy) / max(ev.footprint.z, 0.05);
         let w = max(0.0, 1.0 - dot(d, d));
-        kick += ev.momentum_time.xyz * (w * w * ev.footprint.w / mass);
+        kick += ev.payload.xyz * (w * w * ev.footprint.w / mass);
     }
 
     let next_h = clamp(h + retention * (h - h_prev) + sp.dx_dt_c2_mass.z * lap + dt * kick.y, -1.2, 1.2);
@@ -269,11 +270,12 @@ fn eval_swash(xz: vec2<f32>, t: f32) -> vec3<f32> {
     let bay_bend = xz.y * 0.022 + 0.16 * sin(xz.y * 0.14 + 0.5) + 0.08 * cos(xz.y * 0.31 - 0.4) - xz.x * 0.028;
     let p1 = swash_pulse(t * 0.165 + bay_bend);
     let p2 = swash_pulse(t * 0.102 - bay_bend * 0.65 + 0.37);
-    let lift = 0.02 + p1.x * 0.21 + p2.x * 0.17;
+    let tide = sp.water.x;
+    let lift = tide + 0.02 + p1.x * 0.21 + p2.x * 0.17;
     let rush = clamp(p1.y * 0.80 + p2.y * 0.65, 0.0, 1.0);
     let p1_prev = swash_pulse(t * 0.165 - 0.24 + bay_bend).x;
     let p2_prev = swash_pulse(t * 0.102 - 0.18 - bay_bend * 0.65 + 0.37).x;
-    let wet_env = max(lift + 0.05, 0.22 + max(p1.x, p1_prev * 0.90) * 0.14 + max(p2.x, p2_prev * 0.94) * 0.14);
+    let wet_env = max(lift + 0.05, tide + 0.22 + max(p1.x, p1_prev * 0.90) * 0.14 + max(p2.x, p2_prev * 0.94) * 0.14);
     return vec3<f32>(lift, rush, wet_env);
 }
 
@@ -304,10 +306,10 @@ fn foam_step(@builtin(global_invocation_id) id: vec3<u32>) {
         wave_h += band.disp.y;
     }
     let bed_h = sample_bath(xz);
-    let still_depth = max(0.0, -bed_h);
+    let still_depth = max(0.0, sp.water.x - bed_h);
     let swash_zone = 1.0 - smoothstep(0.15, 2.4, still_depth);
     let sw = eval_swash(xz, t);
-    let total_h = wave_h * mix(0.22, 1.0, smoothstep(-0.18, 1.4, still_depth)) + sw.x * swash_zone;
+    let total_h = wave_h * mix(0.22, 1.0, smoothstep(-0.18, 1.4, still_depth)) + mix(sp.water.x, sw.x, swash_zone);
 
     // 3. Semi-Lagrangian backtrace of persistent foam (drifts onshore on rush, backwash on retreat!)
     let swash_flow = vec2<f32>(-1.8 * sw.y + 0.45 * (1.0 - sw.y), 0.0) * swash_zone;
@@ -328,7 +330,7 @@ fn foam_step(@builtin(global_invocation_id) id: vec3<u32>) {
 
     let whitecap = (1.0 - smoothstep(0.18, 0.72, jac)) * 7.5;
     let shore_inj = bore_band * (5.5 + 14.0 * sw.y) + breaker_band * (2.5 + 6.5 * sw.y) + contact_splash * 8.0;
-    let next_foam = select(
+    var next_foam = select(
         0.0,
         clamp(drift_foam * exp(-0.92 * dt) + (whitecap + shore_inj) * dt, 0.0, 0.96),
         depth > 0.005,
@@ -345,10 +347,17 @@ fn foam_step(@builtin(global_invocation_id) id: vec3<u32>) {
     let count = sp.origin_size_count.w;
     for (var i: i32 = 0; i < count; i = i + 1) {
         let ev = contacts[i];
-        if (ev.momentum_time.w < -0.5) {
+        if (ev.payload.w < -0.5) {
             let d = length(xz - ev.footprint.xy) / max(ev.footprint.z, 0.08);
-            if (d < 1.2) {
-                let stamp = smoothstep(1.15, 0.15, d);
+            if (ev.payload.w < -1.5) {
+                // A thin foam collar along the exposed rim, only where the
+                // advancing swash intersects part of the animal or shell bed.
+                if (d < 1.6 && depth > 0.005 && total_h > ev.payload.x && total_h < ev.payload.y) {
+                    let rim = 1.0 - smoothstep(0.0, 0.65, abs(d - 0.90));
+                    next_foam = min(0.96, next_foam + rim * sw.y * dt * 24.0);
+                }
+            } else if (d < 1.2) {
+                let stamp = 1.0 - smoothstep(0.15, 1.15, d);
                 next_fp = min(1.0, max(next_fp, stamp));
             }
         }

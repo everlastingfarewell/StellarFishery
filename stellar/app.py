@@ -134,7 +134,7 @@ def _next_shot_index(directory):
 
 
 class App:
-    def __init__(self, width=1024, height=768, initial_height=1.6, app_dir=None):
+    def __init__(self, width=1024, height=768, initial_height=1.6, app_dir=None, *, game=None):
         self.display_size = (width, height)
         self.app_dir = Path(app_dir) if app_dir else APP_DIR
         self.ocean = Ocean.for_display(width, height)
@@ -147,7 +147,7 @@ class App:
         self.scene = Scene()
         self.ocean.scene = self.scene
         self.moving_ocean.scene = self.scene
-        self.game = FisheryGame(bottom_height)
+        self.game = game if game is not None else FisheryGame(bottom_height)
         self.cam_state = SmoothCameraState()
         self.gpu_renderer = None        # optional GpuWorldRenderer for WebRTC Route B
         self._prev_cam_xz = (self.ocean.camera.x, self.ocean.camera.z)
@@ -458,8 +458,7 @@ class App:
         raw_cnt = sum(self.game.raw_fish.values())
         cook_cnt = sum(self.game.cooked.values())
         line1 = f"[{loc}] {wname} 弹:{self.game.ammo}  金:{self.game.coins}  鱼:{raw_cnt}  菜:{cook_cnt}"
-        line2 = self.game.mission_summary()
-        return f"{line1}\n{line2}"
+        return line1
 
     def placement_step(self, axes, seconds):
         """Move and turn the object being placed in camera-relative directions."""
@@ -1086,7 +1085,8 @@ def build_menu(app: App):
                  digits=2)),
         item("光源颜色", run=app.edit_light_colour, text=lambda: "%02x%02x%02x" % tuple(
             int(v * 255) for v in app.scene.light.color)),
-        item("太阳方向", run=app.sun_next, text=app.sun_label),
+        (item("自动昼夜", text=app.game.clock.label, run=lambda: app.note("24 分钟一昼夜，日月自动东升西落"))
+         if app.game.clock else item("太阳方向", run=app.sun_next, text=app.sun_label)),
         item("环境光", kind="param", step=0.05,
              run=lambda d: setattr(app.scene.light, "ambient",
                                    float(np.clip(app.scene.light.ambient + d, 0.05, 1.0))),
@@ -1145,7 +1145,7 @@ def build_menu(app: App):
     fishery = Page("渔场", [
         item("抛竿/收竿钓鱼", run=lambda: (setattr(app.menu, "open", False), app.game.cast_rod(app.ocean.camera, 0.0, app._now or time.monotonic())),
              text=lambda: app.game.fishing.state),
-        item("交付任务/卖鱼", run=lambda: app.game.deliver_or_sell(app._now or time.monotonic()),
+        item("出售料理或渔获", run=lambda: app.game.deliver_or_sell(app._now or time.monotonic()),
              text=lambda: f"{app.game.coins}金"),
         item("营地加工烹饪", run=app.choose_recipe_cook,
              text=lambda: f"生鱼{sum(app.game.raw_fish.values())}"),

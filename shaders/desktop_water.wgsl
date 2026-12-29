@@ -35,7 +35,8 @@ struct FrameUniforms {
     bath_rect: vec4<f32>,         // x = x0, y = z0, z = 1/span_x, w = 1/span_z
     bath_meta: vec4<f32>,         // x = w, y = h, z = swell_amp, w = wind_factor
     clip_center: vec4<f32>,       // x = cx, y = cz, z = csm_split, w = exposure
-    ui_fx: vec4<f32>,             // x = modal backdrop blur (0..1), yzw = reserved
+    ui_fx: vec4<f32>,             // x = backdrop blur, y = daylight, z = moon active
+    celestial: vec4<f32>,         // xyz = linear light RGB, w = mean water level
 };
 
 struct OceanField {
@@ -147,11 +148,12 @@ fn eval_swash(xz: vec2<f32>, t: f32) -> vec3<f32> {
     let bay_bend = xz.y * 0.022 + 0.16 * sin(xz.y * 0.14 + 0.5) + 0.08 * cos(xz.y * 0.31 - 0.4) - xz.x * 0.028;
     let p1 = swash_pulse(t * 0.165 + bay_bend);
     let p2 = swash_pulse(t * 0.102 - bay_bend * 0.65 + 0.37);
-    let lift = 0.02 + p1.x * 0.21 + p2.x * 0.17;
+    let tide = frame.celestial.w;
+    let lift = tide + 0.02 + p1.x * 0.21 + p2.x * 0.17;
     let rush = clamp(p1.y * 0.80 + p2.y * 0.65, 0.0, 1.0);
     let p1_prev = swash_pulse(t * 0.165 - 0.24 + bay_bend).x;
     let p2_prev = swash_pulse(t * 0.102 - 0.18 - bay_bend * 0.65 + 0.37).x;
-    let wet_env = max(lift + 0.05, 0.22 + max(p1.x, p1_prev * 0.90) * 0.14 + max(p2.x, p2_prev * 0.94) * 0.14);
+    let wet_env = max(lift + 0.05, tide + 0.22 + max(p1.x, p1_prev * 0.90) * 0.14 + max(p2.x, p2_prev * 0.94) * 0.14);
     return vec3<f32>(lift, rush, wet_env);
 }
 
@@ -211,29 +213,6 @@ fn ring_addr(c: vec2<i32>) -> u32 {
     return u32(phys.y * n + phys.x);
 }
 
-fn physical_sky_color(rd: vec3<f32>) -> vec3<f32> {
-    let sun = normalize(frame.sun_dir_int.xyz);
-    let sun_elev = clamp(sun.y, 0.0, 1.0);
-    let up = clamp(rd.y, 0.0, 1.0);
-    let sunset = clamp(1.0 - sun_elev * 1.55, 0.0, 1.0);
-    let zenith = mix(vec3<f32>(0.06, 0.24, 0.68), vec3<f32>(0.05, 0.09, 0.28), sunset);
-    let horizon = mix(vec3<f32>(0.42, 0.68, 0.86), vec3<f32>(0.96, 0.34, 0.10), sunset);
-    var col = mix(horizon, zenith, pow(up, 0.50));
-    let sdot = max(dot(rd, sun), 0.0);
-    let mie_col = mix(vec3<f32>(1.0, 0.90, 0.72), vec3<f32>(1.0, 0.38, 0.08), sunset);
-    col += mie_col * (pow(sdot, 9.0) * 0.34 + pow(sdot, 96.0) * 0.90);
-    col += mix(vec3<f32>(4.8, 4.4, 3.6), vec3<f32>(5.5, 2.2, 0.65), sunset) * smoothstep(0.9991, 0.9997, sdot);
-    if (rd.y > 0.025) {
-        let cu = rd.xz / (rd.y + 0.14) * 1.05 + vec2<f32>(frame.eye_time.w * 0.012, frame.eye_time.w * 0.004);
-        let n1 = fbm2(cu * 1.6);
-        let n2 = fbm2(cu * 3.2 + vec2<f32>(4.2, 1.9));
-        let density = smoothstep(0.48, 0.78, n1 * 0.68 + n2 * 0.32) * smoothstep(0.025, 0.18, rd.y);
-        let cloud_lit = mix(vec3<f32>(0.95, 0.97, 1.0), vec3<f32>(1.15, 0.66, 0.38), sunset);
-        let cloud_shad = mix(vec3<f32>(0.42, 0.54, 0.68), vec3<f32>(0.42, 0.25, 0.32), sunset);
-        col = mix(col, mix(cloud_shad, cloud_lit, clamp(0.45 + 0.55 * n2, 0.0, 1.0)), density * 0.78);
-    }
-    return col;
-}
 
 // ---------------------------------------------------------------------------
 // Vertex Stage: Stitched 8-Level GPU Clipmap + FFT + Wave PDE + Shoaling
@@ -265,7 +244,7 @@ fn water_vs(@builtin(vertex_index) id: u32) -> WaterVertex {
 
     // Real 2D bathymetry at vertex for shoaling & shore wave damping
     let bed_h = sample_bath(xz);
-    let still_depth = max(0.0, -bed_h);
+    let still_depth = max(0.0, frame.celestial.w - bed_h);
     let shoal_amp = smoothstep(-0.18, 1.45, still_depth);
     let shoal_horiz = smoothstep(0.0, 1.8, still_depth);
 
@@ -305,7 +284,8 @@ fn water_vs(@builtin(vertex_index) id: u32) -> WaterVertex {
     // Steep frothy curling bore lip on the rushing front edge of incoming waves!
     let bore_band = smoothstep(-0.08, 0.04, pre_depth) * (1.0 - smoothstep(0.05, 0.26, max(pre_depth, 0.0)));
     let bore_lip = sw.y * 0.048 * bore_band;
-    pos.y += (sw.x + bore_lip) * swash_zone;
+    let astronomical_tide = frame.celestial.w;
+    pos.y += astronomical_tide + (sw.x - astronomical_tide + bore_lip) * swash_zone;
     local_slope.x -= sw.y * 0.34 * bore_band * swash_zone;
 
     // GPU-advected foam from local interaction patch + surging bore & offshore whitecaps
@@ -317,7 +297,7 @@ fn water_vs(@builtin(vertex_index) id: u32) -> WaterVertex {
     let far_shore = (1.0 - smoothstep(0.14, 0.50, max(far_depth, 0.0)))
                   * smoothstep(0.06, 0.18, far_depth)
                   * (0.28 + 0.42 * sw.y);
-    let far_crest = smoothstep(0.36, 0.75, pos.y + length(local_slope + spectral_slope) * 0.35)
+    let far_crest = smoothstep(0.36, 0.75, pos.y - frame.celestial.w + length(local_slope + spectral_slope) * 0.35)
                   * frame.bath_meta.w * (1.0 - local_w) * 0.55;
     let foam_cov = clamp(max(local_foam, (far_bore + far_shore) * (1.0 - local_w * 0.45)) + far_crest, 0.0, 0.98);
 
@@ -530,15 +510,16 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
     let view = view_vec / max(dist, 1e-4);
     let sun = normalize(frame.sun_dir_int.xyz);
     let sun_int = frame.sun_dir_int.w;
+    let skylight = mix(0.09, 1.0, frame.ui_fx.y);
     let sunset = clamp(1.0 - clamp(sun.y, 0.0, 1.0) * 1.55, 0.0, 1.0);
-    let sun_col = mix(vec3<f32>(1.05, 0.99, 0.90), vec3<f32>(1.25, 0.62, 0.28), sunset) * sun_int * 1.65;
+    let sun_col = frame.celestial.rgb * sun_int * 1.65;
 
     let footprint = max(length(dpdx(v.world.xz)), length(dpdy(v.world.xz)));
     // Evaluate the FFT slopes at the fragment's undisplaced wave coordinates.
     // Highlights follow the same field across triangles and clipmap levels.
     let offset = abs(v.wave_xz - frame.clip_center.xy);
     let radius = max(offset.x, offset.y);
-    let still_depth = max(0.0, -sample_bath(v.wave_xz));
+    let still_depth = max(0.0, frame.celestial.w - sample_bath(v.wave_xz));
     let damping = mix(0.28, 1.0, smoothstep(-0.18, 1.45, still_depth));
     let wavelengths = array<f32, 3>(4.0, 0.5, 0.0625);
     var slope = v.local_slope + capillary_micro_slope(v.world.xz, dist, footprint);
@@ -559,16 +540,21 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
         let refr_air = refract(-view, nu, 1.333);
         let tir = length(refr_air) < 0.001;
         let f_uw = 0.02 + 0.98 * pow(1.0 - cos_i, 4.0);
-        let uw_refl = vec3<f32>(0.015, 0.11, 0.15) * (0.6 + 0.4 * max(sun.y, 0.1));
+        let uw_refl = skylight * vec3<f32>(0.015, 0.11, 0.15) * (0.6 + 0.4 * max(sun.y, 0.1));
+        let depth = max(0.0, frame.celestial.w - frame.eye_time.y);
+        let deep_water = skylight * vec3<f32>(0.016, 0.135, 0.175) * exp(-max(depth - 3.0, 0.0) * 0.062);
+        let water_path = max(0.0, dist - 2.0);
+        let trans = exp(-vec3<f32>(0.26, 0.088, 0.050) * water_path);
         if (tir) {
-            return vec4<f32>(uw_refl + vec3<f32>(0.03, 0.18, 0.20) * (1.0 - cos_i), 1.0);
+            let reflected_water = uw_refl + skylight * vec3<f32>(0.03, 0.18, 0.20) * (1.0 - cos_i);
+            return vec4<f32>(mix(deep_water, reflected_water, trans), 1.0);
         }
         let dir_air = normalize(refr_air);
         let sky_through = physical_sky_color(dir_air);
         let hit = trace_air_refraction(v.world, dir_air);
         let through = mix(sky_through, hit.color, hit.confidence) * vec3<f32>(0.78, 0.96, 1.02);
         let col_uw = mix(through, uw_refl, clamp(f_uw, 0.0, 1.0));
-        return vec4<f32>(col_uw, 1.0);
+        return vec4<f32>(mix(deep_water, col_uw, trans), 1.0);
     }
 
     // Above-water optics: clamp grazing normal upward so reflections never dip black
@@ -576,7 +562,8 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
         n = normalize(mix(n, vec3<f32>(0.0, 1.0, 0.0), 0.35));
     }
     let ndv = clamp(dot(n, view), 0.001, 1.0);
-    let shadow = sample_water_shadow(v.world, v.view_z);
+    let shadow_weight = smoothstep(0.0, 0.22, sun_int);
+    let shadow = mix(1.0, sample_water_shadow(v.world, v.view_z), shadow_weight);
 
     // 1. True Screen-Space Refraction with Foreground-Occlusion Leak Rejection!
     let depth_diff = max(0.0, opaque_z - v.view_z);
@@ -598,12 +585,12 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
     let has_opaque_bed = eff_scene_z < 520.0;
     let optical_path = select(analytic_path, min(screen_path, analytic_path * 1.45 + 0.5), has_opaque_bed);
 
-    // Tropical clear turquoise-to-deep-indigo Beer-Lambert extinction coefficients (R absorbs fast, B penetrates far!)
-    let sigma_rgb = vec3<f32>(0.46, 0.145, 0.072);
+    // Above-water view only. A longer water column obscures the seabed faster.
+    let sigma_rgb = vec3<f32>(0.74, 0.31, 0.195);
     let transmission = exp(-sigma_rgb * optical_path);
     let shallow_scatter = vec3<f32>(0.028, 0.25, 0.27);
     let deep_scatter = vec3<f32>(0.007, 0.052, 0.105);
-    let water_scatter = mix(shallow_scatter, deep_scatter, smoothstep(0.8, 14.0, optical_path))
+    let water_scatter = skylight * mix(shallow_scatter, deep_scatter, smoothstep(0.8, 14.0, optical_path))
                       * (0.45 + 0.55 * clamp(sun.y, 0.15, 1.0)) * (0.55 + 0.45 * shadow);
     let refracted_water = bg_color * transmission + water_scatter * (vec3<f32>(1.0) - transmission);
 
@@ -611,7 +598,7 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
     let refl_dir = reflect(-view, n);
     let sky_refl = physical_sky_color(vec3<f32>(refl_dir.x, max(refl_dir.y, 0.015), refl_dir.z));
     let ssr = trace_ssr(v.world, refl_dir, dist, v.rough);
-    var reflection = mix(sky_refl, ssr.color, ssr.confidence * (1.0 - v.rough * 1.8));
+    let reflection = mix(sky_refl, ssr.color, ssr.confidence * (1.0 - v.rough * 1.4));
 
     // GGX Solar Specular Glitter (sharp dancing sparkle on crisp wavelets)
     let h_vec = safe_normalize3(sun + view, vec3<f32>(0.0, 1.0, 0.0));
@@ -636,11 +623,11 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
         water_sparkle = sun_col * star * shadow * sp_fade * 2.2;
     }
 
-    // 4. Schlick Fresnel (water IOR 1.333 => F0 = 0.0204)
-    let fresnel = clamp(0.0204 + 0.9796 * pow(1.0 - ndv, 5.0), 0.02, 0.96);
+    // 4. Art-directed Fresnel response, with stronger reflections at oblique angles.
+    let fresnel = mix(0.09, 0.98, pow(1.0 - ndv, 3.5));
 
     // 5. Backlit Wave-Crest Subsurface Scattering (translucent jade-emerald crests!)
-    let crest_h = clamp((v.world.y + 0.05) * 2.4, 0.0, 0.85);
+    let crest_h = clamp((v.world.y - frame.celestial.w + 0.05) * 2.4, 0.0, 0.85);
     let backlit = pow(max(0.0, dot(-view, sun)), 3.2);
     let wrap_sun = max(0.0, dot(n, sun) * 0.6 + 0.4);
     let sss = vec3<f32>(0.035, 0.58, 0.46) * crest_h * (backlit * 0.95 + 0.16 * wrap_sun) * sun_col * (0.4 + 0.6 * shadow);
@@ -673,7 +660,7 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
 
                 // Layer A: Subtle submerged milky-turquoise aerated plume only right under crashing bore
                 let sub_veil = smoothstep(0.24, 0.78, foam_raw * (0.58 + 0.52 * breakup)) * thin_edge;
-                let aqua_veil = vec3<f32>(0.20, 0.60, 0.62) * (0.55 + 0.45 * clamp(sun.y, 0.15, 1.0)) * (0.6 + 0.4 * shadow);
+                let aqua_veil = skylight * vec3<f32>(0.20, 0.60, 0.62) * (0.55 + 0.45 * clamp(sun.y, 0.15, 1.0)) * (0.6 + 0.4 * shadow);
                 water_col = mix(water_col, mix(water_col, aqua_veil, 0.48), sub_veil * 0.42);
 
                 // Layer B: Open lacy webbing with clear dark-water pores inside!
@@ -708,12 +695,12 @@ fn water_fs(v: WaterVertex) -> @location(0) vec4<f32> {
                 // Per-bubble 3D hemispherical dome normals -> crisp sunlit pinpoint highlights + cool undersides!
                 let dome_xy = (bm.yz * 0.95 * bub_fade_m + bs.yz * 1.05 * bub_fade_s);
                 let foam_n = safe_normalize3(n + vec3<f32>(dome_xy.x * 1.45, 0.0, dome_xy.y * 1.45), vec3<f32>(0.0, 1.0, 0.0));
-                let f_ndl = max(dot(foam_n, sun), 0.0);
+                let f_ndl = max(dot(foam_n, sun), 0.0) * shadow_weight;
                 let bub_spec = pow(max(dot(foam_n, h_vec), 0.0001), 88.0) * (0.65 + 1.45 * (bm.w * bub_fade_m + bs.w * bub_fade_s + fizz)) * shadow;
                 let foam_shad = vec3<f32>(0.36, 0.56, 0.62);
                 let foam_hi = vec3<f32>(0.98, 1.00, 0.99) * mix(vec3<f32>(1.0), vec3<f32>(1.06, 0.76, 0.50), sunset);
                 let grain_mod = mix(0.86, 1.08, clamp(round_m * 0.5 + round_s * 0.5 + fizz * 0.4, 0.0, 1.0));
-                let foam_lit = mix(foam_shad, foam_hi, 0.30 + 0.70 * f_ndl * shadow) * grain_mod + sun_col * bub_spec * 0.45;
+                let foam_lit = skylight * mix(foam_shad, foam_hi, 0.30 + 0.70 * f_ndl * shadow) * grain_mod + sun_col * bub_spec * 0.45;
                 water_col = mix(water_col, foam_lit, foam_mask * 0.92);
             }
         }

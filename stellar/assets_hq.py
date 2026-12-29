@@ -415,7 +415,7 @@ def _append_3d_leaf(verts, uvs, faces, origin, fwd, side, up_ax, length: float, 
 
 
 def _build_3d_palm_frond(origin, yaw: float, length: float, arch_h: float, droop: float,
-                         leaflet_len: float, n_pairs: int, roll: float, rng) -> Mesh:
+                         leaflet_len: float, n_pairs: int, roll: float, rng, detail=1) -> Mesh:
     """Build ONE complete 3D solid coconut palm frond: curved woody rachis + 2*n_pairs 3D leaflets!"""
     ox, oy, oz = origin
     dx, dz = math.cos(yaw), math.sin(yaw)
@@ -476,7 +476,7 @@ def _build_3d_palm_frond(origin, yaw: float, length: float, arch_h: float, droop
             _append_3d_leaf(
                 verts, uvs, faces, p_att, l_dir, l_side, l_up,
                 length=llen, width=lwid, arch=larch, droop=ldroop, v_fold=lwid * 0.16,
-                segs=3, shape="lanceolate",
+                segs=(2, 3, 5)[detail], shape="lanceolate",
             )
 
     pos = np.asarray(verts, dtype=np.float32)
@@ -485,7 +485,7 @@ def _build_3d_palm_frond(origin, yaw: float, length: float, arch_h: float, droop
     return merge_meshes([rachis_m, leaf_m])
 
 
-def _banyan_leaf_bouquet(anchor, out_dir, radius: float, count: int, seed: int) -> Mesh:
+def _banyan_leaf_bouquet(anchor, out_dir, radius: float, count: int, seed: int, detail=0) -> Mesh:
     """Build a lush 3D cluster of real sculpted curved oval tropical banyan leaves (ZERO discard!)."""
     rng = np.random.default_rng(int(seed) * 197 + 11)
     d = np.asarray(out_dir, dtype=np.float32)
@@ -520,7 +520,7 @@ def _banyan_leaf_bouquet(anchor, out_dir, radius: float, count: int, seed: int) 
         _append_3d_leaf(
             verts, uvs, faces, orig, f, side, up_ax,
             length=llen, width=lwid, arch=llen * 0.12, droop=llen * 0.18, v_fold=lwid * 0.14,
-            segs=2, shape="oval",
+            segs=(2, 3, 4)[detail], shape="oval",
         )
     pos = np.asarray(verts, dtype=np.float32)
     tri = np.asarray(faces, dtype=np.int32)
@@ -532,9 +532,11 @@ def _banyan_leaf_bouquet(anchor, out_dir, radius: float, count: int, seed: int) 
 # --------------------------------------------------------------------------
 def hq_palm_meshes(subdiv_level: int = 1):
     """Return (trunk_mesh, crown_mesh, coconut_mesh) for a high-res 3D tropical coconut palm."""
+    detail = max(0, min(2, subdiv_level))
+
     def build_trunk():
-        rings = 54
-        segs = 20
+        rings = (18, 36, 54)[detail]
+        segs = (8, 14, 20)[detail]
         # Duplicate seam column (segs + 1 cols: uv.x runs cleanly 0.0 -> 1.0 with ZERO vertical zipper seam!)
         cols = segs + 1
         angles = np.linspace(0.0, math.tau, cols, endpoint=True, dtype=np.float32)
@@ -608,7 +610,7 @@ def hq_palm_meshes(subdiv_level: int = 1):
                 yaw = math.radians(ang_off + i * (360.0 / count) + float(rng.uniform(-9.0, 9.0)))
                 r_tilt = roll * (1.0 if i % 2 == 0 else -1.0)
                 orig = (crown_pos[0], crown_pos[1] + y_off, crown_pos[2])
-                fronds.append(_build_3d_palm_frond(orig, yaw, length, arch_h, droop, llen, n_pairs, r_tilt, rng))
+                fronds.append(_build_3d_palm_frond(orig, yaw, length, arch_h, droop, llen, n_pairs, r_tilt, rng, detail))
         return merge_meshes(fronds)
 
     def build_coconuts():
@@ -627,8 +629,8 @@ def hq_palm_meshes(subdiv_level: int = 1):
         return merge_meshes(nuts)
 
     return (
-        _hq_cached("hq_palm_trunk_v6c", build_trunk),
-        _hq_cached("hq_palm_crown_v6", build_crown),
+        _hq_cached(("hq_palm_trunk_v7", detail), build_trunk),
+        _hq_cached(("hq_palm_crown_v7", detail), build_crown),
         _hq_cached("hq_palm_nuts_v6", build_coconuts),
     )
 
@@ -726,9 +728,9 @@ def hq_broadleaf_meshes(subdiv_level: int = 1):
     def build_both():
         trunk_m, anchors = _generate_weber_penn_broadleaf()
         bouquets = []
-        per_anchor = 9 if sub == 0 else (12 if sub == 1 else 15)
+        per_anchor = 12
         for i, (pos, out_d, sc) in enumerate(anchors):
-            bouquets.append(_banyan_leaf_bouquet(pos, out_d, radius=0.92 * sc, count=per_anchor, seed=i + 7))
+            bouquets.append(_banyan_leaf_bouquet(pos, out_d, radius=0.92 * sc, count=per_anchor, seed=i + 7, detail=sub))
         return trunk_m, merge_meshes(bouquets)
 
     pair = _hq_cached(f"hq_broad_wp_v6_s{sub}", build_both)
@@ -999,10 +1001,10 @@ def _coral_branch_tube(points, radii, uv_v0: float, uv_v1: float, segments: int 
     return Mesh(pos, compute_smooth_normals(pos, tri), np.asarray(uvs, dtype=np.float32), tri)
 
 
-def _ruffled_coral_plate(center, radius: float, thickness: float, tilt_deg=(0.0, 0.0), seed: int = 1) -> Mesh:
+def _ruffled_coral_plate(center, radius: float, thickness: float, tilt_deg=(0.0, 0.0), seed: int = 1, detail: int = 2) -> Mesh:
     """Build a gracefully scalloped, silky undulating ruffled reef plate coral disc with growth rings."""
-    n_ang = 60
-    n_rad = 11
+    n_ang = (22, 36, 60)[detail]
+    n_rad = (5, 7, 11)[detail]
     angles = np.linspace(0.0, math.tau, n_ang, endpoint=False, dtype=np.float32)
     top_v, bot_v, top_uv, bot_uv = [], [], [], []
 
@@ -1055,14 +1057,14 @@ def _ruffled_coral_plate(center, radius: float, thickness: float, tilt_deg=(0.0,
     return _transform_mesh(m, pos=center, rot=(tilt_deg[0], 0.0, tilt_deg[1]))
 
 
-def _hollow_tube_sponge(base_pos, lean_xz, height: float, rad: float, seed: int = 1) -> Mesh:
+def _hollow_tube_sponge(base_pos, lean_xz, height: float, rad: float, seed: int = 1, detail: int = 2) -> Mesh:
     """Build a sculpted hollow-mouthed fluted reef tube sponge with rolled rim & dark interior throat."""
-    segs = 14
+    segs = (6, 10, 14)[detail]
     angles = np.linspace(0.0, math.tau, segs, endpoint=False, dtype=np.float32)
     ca, sa = np.cos(angles), np.sin(angles)
     # 9 outer rings rising from base to lip + 4 inner rings descending deep into hollow osculum throat!
-    n_out = 9
-    n_in = 4
+    n_out = (4, 6, 9)[detail]
+    n_in = (2, 3, 4)[detail]
     verts, uvs, faces = [], [], []
     bx, by, bz = base_pos
     lx, lz = lean_xz
@@ -1115,9 +1117,10 @@ def _hollow_tube_sponge(base_pos, lean_xz, height: float, rad: float, seed: int 
     return Mesh(pos, compute_smooth_normals(pos, tri), np.asarray(uvs, dtype=np.float32), tri)
 
 
-def hq_coral_mesh(variant: int = 0) -> Mesh:
+def hq_coral_mesh(variant: int = 0, detail: int = 2) -> Mesh:
     """Build high-precision sculpted tropical coral reef cluster (4 distinct natural reef species)."""
     v = int(variant) % 4
+    detail = max(0, min(2, detail))
 
     def build():
         if v == 0:
@@ -1125,7 +1128,7 @@ def hq_coral_mesh(variant: int = 0) -> Mesh:
             parts = []
             rng = np.random.default_rng(313)
             # Smooth calcified reef holdfast cushion (blends seamlessly into coral trunks!)
-            mound = loop_subdivide(_icosahedron_mesh(1.0), levels=2, crease_angle_deg=180.0)
+            mound = loop_subdivide(_icosahedron_mesh(1.0), levels=detail, crease_angle_deg=180.0)
             mp = mound.positions.copy()
             mp *= (1.0 + 0.08 * np.sin(mp[:, 0] * 7.0) * np.cos(mp[:, 2] * 7.0))[:, None]
             mp[:, 0] *= 0.44
@@ -1150,7 +1153,7 @@ def hq_coral_mesh(variant: int = 0) -> Mesh:
                     y_u = 0.06 + h1 * (u ** 1.15)
                     pts1.append((math.cos(ang_u) * r_u, y_u, math.sin(ang_u) * r_u))
                 parts.append(_coral_branch_tube(
-                    pts1, [0.068, 0.056, 0.046, 0.036, 0.025], 0.10, 0.88, segments=9, seed=i * 7 + 1,
+                    pts1, [0.068, 0.056, 0.046, 0.036, 0.025], 0.10, 0.88, segments=(4, 6, 9)[detail], seed=i * 7 + 1,
                 ))
 
                 # 2 curving secondary forks branching off stations 1 & 2
@@ -1166,7 +1169,7 @@ def hq_coral_mesh(variant: int = 0) -> Mesh:
                         p_root + np.array([math.cos(a2 + sgn * 0.22) * len2 * 0.94, len2 * 1.18, math.sin(a2 + sgn * 0.22) * len2 * 0.94], np.float32),
                     ]
                     parts.append(_coral_branch_tube(
-                        pts2, [0.044, 0.034, 0.025, 0.017], 0.38, 0.96, segments=7, seed=i * 19 + bi * 5,
+                        pts2, [0.044, 0.034, 0.025, 0.017], 0.38, 0.96, segments=(4, 5, 7)[detail], seed=i * 19 + bi * 5,
                     ))
                     # Tertiary delicate antler tine tip
                     p_sub = pts2[2]
@@ -1178,13 +1181,13 @@ def hq_coral_mesh(variant: int = 0) -> Mesh:
                         p_sub + np.array([math.cos(a3) * len3 * 0.80, len3 * 1.08, math.sin(a3) * len3 * 0.80], np.float32),
                     ]
                     parts.append(_coral_branch_tube(
-                        pts3, [0.024, 0.018, 0.012], 0.68, 1.00, segments=6, seed=i * 31 + bi,
+                        pts3, [0.024, 0.018, 0.012], 0.68, 1.00, segments=(3, 4, 6)[detail], seed=i * 31 + bi,
                     ))
             return merge_meshes(parts)
 
         if v == 1:
             # Species 1: High-Res Deep Labyrinth Meandroid Brain Coral (3,840 tris, carved maze valleys!)
-            base = loop_subdivide(_icosahedron_mesh(1.0), levels=3, crease_angle_deg=180.0)
+            base = loop_subdivide(_icosahedron_mesh(1.0), levels=detail + 1, crease_angle_deg=180.0)
             domes = []
             for pos, (sx, sy, sz), sd in (
                 ((0.0, 0.26, 0.0), (0.62, 0.46, 0.58), 19),
@@ -1218,7 +1221,7 @@ def hq_coral_mesh(variant: int = 0) -> Mesh:
             parts = []
             pedestal = _coral_branch_tube(
                 [(0.0, -0.05, 0.0), (0.04, 0.22, -0.02), (-0.02, 0.48, 0.03), (0.01, 0.68, 0.0)],
-                [0.24, 0.16, 0.11, 0.08], 0.05, 0.35, segments=10, nodule_amp=0.10, seed=55,
+                [0.24, 0.16, 0.11, 0.08], 0.05, 0.35, segments=(5, 7, 10)[detail], nodule_amp=0.10, seed=55,
             )
             parts.append(pedestal)
             plate_specs = [
@@ -1229,7 +1232,7 @@ def hq_coral_mesh(variant: int = 0) -> Mesh:
                 ((-0.18, 0.22,  0.30), 0.40, 0.060, ( 9.0,  6.0), 67),
             ]
             for ctr, rad, thick, tilt, sd in plate_specs:
-                parts.append(_ruffled_coral_plate(ctr, rad, thick, tilt_deg=tilt, seed=sd))
+                parts.append(_ruffled_coral_plate(ctr, rad, thick, tilt_deg=tilt, seed=sd, detail=detail))
             return merge_meshes(parts)
 
         # Species 3: Sculpted Hollow Fluted Reef Tube Sponges / Organ-Pipe Cluster (12 fluted tubes!)
@@ -1248,10 +1251,10 @@ def hq_coral_mesh(variant: int = 0) -> Mesh:
             lean = float(rng.uniform(0.08, 0.28)) * (0.6 if ring == 0 else 1.2)
             h = float(rng.uniform(0.68, 1.02)) if ring == 0 else float(rng.uniform(0.36, 0.68))
             rad = float(rng.uniform(0.085, 0.125)) if ring == 0 else float(rng.uniform(0.065, 0.095))
-            parts.append(_hollow_tube_sponge((bx, 0.04, bz), (math.cos(a) * lean, math.sin(a) * lean), h, rad, seed=i * 13 + 7))
+            parts.append(_hollow_tube_sponge((bx, 0.04, bz), (math.cos(a) * lean, math.sin(a) * lean), h, rad, seed=i * 13 + 7, detail=detail))
         return merge_meshes(parts)
 
-    return _hq_cached(f"hq_coral_v6_{v}", build)
+    return _hq_cached(("hq_coral_v7", v, detail), build)
 
 
 # --------------------------------------------------------------------------
@@ -1482,10 +1485,10 @@ def _build_cabin_static_meshes():
     }
 
 
-def hq_cabin_parts(cx, cz, ground_y, door_open=False):
+def hq_cabin_parts(cx, cz, ground_y, door_open=False, scale=(1.0, 1.0, 1.0)):
     """High-detail coastal stilt fisherman's cabin with porch, shingled gable roof, shutters & lantern."""
     c = _hq_cached("hq_cabin_static_v3", _build_cabin_static_meshes)
-    base_tr = Transform((cx, ground_y, cz))
+    base_tr = Transform((cx, ground_y, cz), scale=scale)
 
     stone_mat = Material(color=(0.48, 0.47, 0.45), roughness=0.90, texture="grain", texture_scale=4.0)
     wall_mat = Material(color=(0.76, 0.60, 0.42), roughness=0.76, texture="grain", texture_scale=4.0)
@@ -1509,17 +1512,36 @@ def hq_cabin_parts(cx, cz, ground_y, door_open=False):
         RenderPart(c["lifebuoy"], buoy_mat, base_tr, tag="cabin"),
     ]
 
-    fx = cx + 2.04
+    if scale[0] > 1.0:
+        ridge = _hq_cached("hq_cabin_ridge_trim", lambda: merge_meshes([
+            _transform_mesh(cube(1.0), (0, 4.26, 0), scale=(5.0, 0.12, 0.20)),
+            *(_transform_mesh(cube(1.0), (x, 2.64, z), scale=(0.13, 0.18, 4.28))
+              for x, z in ((-2.17, 0.0), (2.16, 0.0))),
+            *(_transform_mesh(cube(1.0), (2.14, y, z), scale=(0.16, 0.12, span))
+              for y, z, span in ((2.25, 0, 1.5), (1.16, -1.30, 0.42), (1.16, 1.30, 0.42))),
+            *(_transform_mesh(cube(1.0), (3.24, 2.10, z), (0, 0, 42), (.57, .10, .10))
+              for z in (-1.75, 1.75)),
+            *(_transform_mesh(cube(1.0), (0, 2.81, z), scale=(4.68, .11, .15))
+              for z in (-2.13, 2.13)),
+        ]))
+        parts.append(RenderPart(ridge, frame_mat, base_tr, tag="cabin"))
+        chimney = _hq_cached("hq_cabin_chimney", lambda: merge_meshes([
+            *(_transform_mesh(cube(1.0), (-1.17 + .012 * (i % 2), 3.16 + i * .157, -.83),
+                              scale=(.63, .148, .58)) for i in range(12)),
+            _transform_mesh(cube(1.0), (-1.17, 5.02, -.83), scale=(.76, .11, .71)),
+        ]))
+        parts.append(RenderPart(chimney, stone_mat, base_tr, tag="rock"))
+    fx = cx + 2.04 * scale[0]
     if door_open:
-        d_tr = Transform((fx + 0.56, ground_y + 1.16, cz - 0.54), (0, 82, 0))
+        d_tr = Transform((fx + 0.56 * scale[0], ground_y + 1.16, cz - 0.54 * scale[2]), (0, 82, 0), scale)
     else:
-        d_tr = Transform((fx, ground_y + 1.16, cz), (0, 0, 0))
+        d_tr = Transform((fx, ground_y + 1.16, cz), scale=scale)
     parts.append(RenderPart(c["door_wood"], door_mat, d_tr, tag="cabin_door"))
     parts.append(RenderPart(c["door_brass"], brass_mat, d_tr, tag="cabin_door"))
     return parts
 
 
-def _build_pier_static_meshes():
+def _build_pier_static_meshes(extended=False):
     """Build extended 16.8m wooden coastal pier (x in [-7.25, +9.65], deck top y=0.58).
 
     Features 56 spaced weathered planks, beach entry ramp, 18 deep pilings/bollards,
@@ -1528,17 +1550,27 @@ def _build_pier_static_meshes():
     def _box(pos, scale, rot=(0, 0, 0)):
         return _transform_mesh(cube(1.0), pos=pos, rot=rot, scale=scale)
 
+    from .desktop_coast import PIER_DECK, PIER_LENGTH, PIER_POSTS, PIER_START
+    start, length = (PIER_START, PIER_LENGTH) if extended else (-7.25, 16.9)
+    center = start + length / 2
+    end_post = PIER_POSTS[-1] if extended else 9.4
     planks = []
     # 56 individual weathered spaced wooden planks across x in [-7.20, +9.60] (deck top = 0.58!)
     rng = np.random.default_rng(404)
-    for i in range(56):
-        px = -7.12 + i * 0.302
+    for i in range(round(length / 0.302)):
+        px = start + (i + 0.5) * length / round(length / 0.302)
         y_jit = float(rng.uniform(-0.007, 0.007))
         len_jit = float(rng.uniform(-0.04, 0.04))
         planks.append(_box((px, 0.54 + y_jit, 0.0), (0.262, 0.08, 2.24 + len_jit)))
     # Sloped landward beach entry ramp boards connecting dry/mid sand seamlessly up to deck
-    planks.append(_box((-7.50, 0.44, 0.0), (0.48, 0.075, 2.16), rot=(0, 0, 18)))
-    planks.append(_box((-7.92, 0.30, 0.0), (0.46, 0.075, 2.12), rot=(0, 0, 20)))
+    if extended:
+        for i in range(10):
+            top = 0.52 + (PIER_DECK - 0.52) * (i + 1) / 10
+            x = start - 5.0 + (i + 0.5) * 0.5
+            planks.append(_box((x, top - (PIER_DECK - 0.58) - 0.05, 0.0), (0.50, 0.10, 2.2)))
+    else:
+        planks.append(_box((-7.50, 0.44, 0.0), (0.48, 0.075, 2.16), rot=(0, 0, 18)))
+        planks.append(_box((-7.92, 0.30, 0.0), (0.46, 0.075, 2.12), rot=(0, 0, 20)))
 
     # Mid-pier wooden fisherman's bench on left side (x = 1.6..3.4, z = -0.68)
     planks.append(_box((2.50, 0.96, -0.68), (1.75, 0.06, 0.42)))
@@ -1546,37 +1578,37 @@ def _build_pier_static_meshes():
 
     posts = []
     # Heavy under-deck stringers spanning the full 16.8m pier (center x = +1.20)
-    posts.append(_box((1.20, 0.42, -0.88), (16.9, 0.14, 0.16)))
-    posts.append(_box((1.20, 0.42,  0.88), (16.9, 0.14, 0.16)))
-    posts.append(_box((1.20, 0.42,  0.00), (16.8, 0.12, 0.14)))
+    posts.append(_box((center, 0.42, -0.88), (length, 0.14, 0.16)))
+    posts.append(_box((center, 0.42,  0.88), (length, 0.14, 0.16)))
+    posts.append(_box((center, 0.42,  0.00), (length, 0.12, 0.14)))
     # Side wooden curb rails
-    posts.append(_box((1.20, 0.62, -1.04), (16.9, 0.08, 0.10)))
-    posts.append(_box((1.20, 0.62,  1.04), (16.9, 0.08, 0.10)))
+    posts.append(_box((center, 0.62, -1.04), (length, 0.08, 0.10)))
+    posts.append(_box((center, 0.62,  1.04), (length, 0.08, 0.10)))
     # Bench legs
     for bx in (1.78, 3.22):
         posts.append(_box((bx, 0.76, -0.68), (0.09, 0.36, 0.38)))
 
     # 9 piling pairs (18 pilings) reaching deep into the offshore reef bed (-3.4m)
-    px_list = (-6.8, -4.8, -2.8, -0.8, 1.2, 3.2, 5.2, 7.2, 9.4)
+    px_list = PIER_POSTS if extended else (-6.8, -4.8, -2.8, -0.8, 1.2, 3.2, 5.2, 7.2, 9.4)
     for idx, px in enumerate(px_list):
         posts.append(_box((px, 0.34, 0.0), (0.16, 0.16, 2.26)))
         for sgn in (-1.0, 1.0):
-            top_h = 1.22 if (idx in (0, 2, 4, 6, 8)) else 0.98
-            cyl_h = top_h + 3.40
+            top_h = 1.22 if (idx % 2 == 0) else 0.98
+            cyl_h = top_h + (13.0 if extended else 3.40)
             cy = top_h - cyl_h * 0.5
             posts.append(_transform_mesh(cylinder(0.13, cyl_h, 10), (px, cy, sgn * 1.02)))
             posts.append(_transform_mesh(frustum(10, 0.135, 0.085, 0.075), (px, top_h + 0.036, sgn * 1.02)))
 
     # Seaward end-of-pier lantern post at far left corner (9.4, -1.02)
-    posts.append(_transform_mesh(cylinder(0.062, 1.65, 8), (9.4, 1.80, -1.02)))
-    posts.append(_box((9.22, 2.58, -1.02), (0.46, 0.065, 0.065)))
+    posts.append(_transform_mesh(cylinder(0.062, 1.65, 8), (end_post, 1.80, -1.02)))
+    posts.append(_box((end_post - 0.18, 2.58, -1.02), (0.46, 0.065, 0.065)))
 
     # Draped catenary mooring ropes along the entire 16.2m left railing + seaward rope coils!
     ropes = []
     for i in range(len(px_list) - 1):
         x0, x1 = px_list[i], px_list[i + 1]
-        y0 = 1.10 if (i in (0, 2, 4, 6)) else 0.88
-        y1 = 1.10 if (i + 1 in (2, 4, 6, 8)) else 0.88
+        y0 = 1.10 if (i % 2 == 0) else 0.88
+        y1 = 1.10 if ((i + 1) % 2 == 0) else 0.88
         rpts = []
         for si in range(7):
             u = si / 6.0
@@ -1585,15 +1617,15 @@ def _build_pier_static_meshes():
             rpts.append((rx, ry, -1.02))
         ropes.append(_swept_tube(rpts, [0.028] * 7, segments=6, cap_end=False))
     # Rope collars wrapped around seaward mooring bollards (x = 9.4 & x = 5.2)
-    for bpx in (5.2, 9.4):
+    for bpx in (5.2, end_post):
         for sgn in (-1.0, 1.0):
             for r_off in (0.78, 0.84, 0.90):
                 ropes.append(_transform_mesh(cylinder(0.15, 0.045, 10), (bpx, r_off, sgn * 1.02)))
 
-    lantern_glow = _transform_mesh(cylinder(0.105, 0.21, 8), (9.04, 2.40, -1.02))
+    lantern_glow = _transform_mesh(cylinder(0.105, 0.21, 8), (end_post - 0.36, 2.40, -1.02))
     lantern_cap = merge_meshes([
-        _transform_mesh(cone(0.165, 0.115, 8), (9.04, 2.54, -1.02)),
-        _transform_mesh(cylinder(0.125, 0.04, 8), (9.04, 2.28, -1.02)),
+        _transform_mesh(cone(0.165, 0.115, 8), (end_post - 0.36, 2.54, -1.02)),
+        _transform_mesh(cylinder(0.125, 0.04, 8), (end_post - 0.36, 2.28, -1.02)),
     ])
     return {
         "planks": merge_meshes(planks),
@@ -1604,10 +1636,11 @@ def _build_pier_static_meshes():
     }
 
 
-def hq_pier_parts(pier_z: float = -12.0):
+def hq_pier_parts(pier_z: float = -12.0, extended=False):
     """High-detail extended 16.8m wooden coastal pier with bench, ropes & glowing seaward lantern."""
-    p = _hq_cached("hq_pier_static_v5", _build_pier_static_meshes)
-    tr = Transform((0.0, 0.0, pier_z))
+    from .desktop_coast import PIER_DECK
+    p = _hq_cached(("hq_pier_static", extended), lambda: _build_pier_static_meshes(extended))
+    tr = Transform((0.0, PIER_DECK - 0.58 if extended else 0.0, pier_z))
     plank_mat = Material(color=(0.56, 0.40, 0.24), roughness=0.78, texture="grain", texture_scale=5.0)
     post_mat = Material(color=(0.34, 0.24, 0.16), roughness=0.86, texture="grain", texture_scale=3.0)
     rope_mat = Material(color=(0.76, 0.65, 0.44), roughness=0.90)

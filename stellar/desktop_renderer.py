@@ -24,6 +24,7 @@ Unifies all four graphical milestones into one real-time 60fps desktop pipeline:
 """
 import math
 from dataclasses import replace
+from functools import lru_cache
 from pathlib import Path
 import time
 
@@ -51,6 +52,8 @@ from .assets_hq import (
 )
 from .camera_collision import MeshVolume, component_bounds, constrain_eye, mesh_bounds, occluding_scenery, visible_index_ranges
 from .character import build_character_parts
+from .coastal_habitats import fence_section, habitat_meshes
+from .desktop_coast import COAST_LIMIT, LAND_LIMIT, SEA_LIMIT, VIEW_DISTANCE, coastal_chunk, lod_for_distance, tide_height
 from .config import CONTACT_THICKNESS, DENSITY, DT, DX, N, SHADERS, SPEED
 from .game import SPECIES_INFO, RenderPart, _cached, _transform_mesh, build_fishing_line_parts, merge_meshes
 from .handheld import bottom_height, palms
@@ -65,7 +68,7 @@ BATH_SIZE = 512
 BATH_HALF_SPAN = 128.0
 MAX_DRAWS = 1536
 OBJ_STRIDE = 256
-FRAME_BYTES = 480  # 4*mat4 (256) + 14*vec4 (224) = 480 bytes
+FRAME_BYTES = 496  # 4*mat4 + 15*vec4
 MAX_CONTACTS = 64
 TEX_IDS = {"plain": 0.0, "checker": 1.0, "stripes": 2.0, "grain": 3.0}
 
@@ -75,14 +78,6 @@ SEA_PRESETS = [
     {"name": "涌浪海湾", "speed": 6.0, "swell": 0.26, "chop": 1.35, "wind_factor": 1.35},
     {"name": "风浪大作", "speed": 8.2, "swell": 0.42, "chop": 1.55, "wind_factor": 1.75},
 ]
-
-TIME_PRESETS = [
-    ("热带晴空", (0.42, 0.78, -0.46), 1.15, 0.34),
-    ("上午海湾", (0.58, 0.62, -0.52), 1.12, 0.32),
-    ("金色日落", (0.94, 0.14, -0.30), 1.32, 0.28),
-    ("逆光碎金", (-0.52, 0.34, 0.78), 1.24, 0.30),
-]
-
 
 def jonswap_seeds_64(speed=4.2, direction=0.72, fetch=14000.0, spread=4):
     """Build 3-cascade 64x64 directional JONSWAP complex spectrum seeds."""
@@ -130,6 +125,9 @@ def tropical_shore_x(z):
         + 1.35 * np.sin(za * 0.145 - 0.85)
         + 0.58 * np.cos(za * 0.31 + 1.2)
         + 0.24 * np.sin(za * 0.62 - 0.35)
+        - 9.0 * np.exp(-((za + 227.0) / 18.0) ** 2)
+        - 8.0 * np.exp(-((za - 74.0) / 16.0) ** 2)
+        - 10.0 * np.exp(-((za - 233.0) / 21.0) ** 2)
     ).astype(np.float32)
     if np.isscalar(z):
         return float(out)
@@ -145,9 +143,10 @@ def coastal_height(x, z):
 
     # The shelf deepens seaward. Each land tier rises until the inland terrace.
     # Keep sand ripples in the material so the terrain cannot trap water in hollows.
-    sea_depth = -0.145 * offshore - 0.095 * np.maximum(offshore - 10.0, 0.0)
-    swash_ramp = 0.073 * np.minimum(inland, 6.5)
-    dry_beach = 0.074 * np.clip(inland - 6.5, 0.0, 16.5)
+    sea_depth = -(0.055 * offshore + 0.110 * np.maximum(offshore - 10.0, 0.0)
+                  + 0.250 * np.maximum(offshore - 42.0, 0.0) + 0.220 * np.maximum(offshore - 94.0, 0.0))
+    swash_ramp = 0.048 * np.minimum(inland, 9.0)
+    dry_beach = 0.074 * np.clip(inland - 9.0, 0.0, 14.0)
     jungle_rise = 0.185 * np.maximum(inland - 23.0, 0.0)
     land_height = np.minimum(swash_ramp + dry_beach + jungle_rise, 4.6)
     height = np.where(offshore >= 0.0, sea_depth, land_height).astype(np.float32)
@@ -267,7 +266,7 @@ def csm_light_vp(sun_dir, center, extent: float, near: float = 1.0, far: float =
 
 
 def _mat_kind_and_sway(tag: str, two_sided: bool = False):
-    """Map semantic world tags to shader material kind (0..7) and wind sway."""
+    """Map semantic world tags to shader material kind and wind sway."""
     if tag in ("palm_crown", "forest_canopy", "forest_needles", "bush"):
         return 1.0, 1.0
     if tag == "rock":
@@ -280,14 +279,35 @@ def _mat_kind_and_sway(tag: str, two_sided: bool = False):
         return 4.0, 0.0
     if tag == "coral":
         return 6.0, 0.0
+    if tag == "pelagic":
+        return 8.0, 0.0
+    if tag == "migrating":
+        return 9.0, 0.0
+    if tag == "habitat":
+        return 10.0, 0.0
     if two_sided:
         return 5.0, 0.0
     return 0.0, 0.0
 
 
-def _bake_world_mesh(mesh: Mesh, tr: Transform) -> Mesh:
+@lru_cache(maxsize=2048)
+def _habitat_matrix(x, y, z, size, yaw, grounded):
+    """Keep bottom dwellers tangent to the seabed even on the continental slope."""
+    m = Transform((x, y, z), (0, yaw, 0), (size,) * 3).matrix()
+    if grounded:
+        dx, dz = coastal_height(x + np.array([.15, -.15, 0, 0]),
+                                z + np.array([0, 0, .15, -.15])).reshape(2, 2)
+        up = np.array([dx[1]-dx[0], .30, dz[1]-dz[0]])
+        up /= np.linalg.norm(up)
+        right = np.cross(up, m[:3, 2])
+        right /= np.linalg.norm(right)
+        m[:3, :3] = np.column_stack((right, up, np.cross(right, up))) * size
+    return m
+
+
+def _bake_world_mesh(mesh: Mesh, tr: Transform | np.ndarray) -> Mesh:
     """Transform a Mesh's positions & normals into world space once for static GPU chunk batching."""
-    m = tr.matrix()
+    m = tr.matrix() if isinstance(tr, Transform) else tr
     r = m[:3, :3]
     t = m[:3, 3]
     pos = (mesh.positions @ r.T + t).astype(np.float32)
@@ -328,9 +348,8 @@ class DesktopHighPrecisionRenderer:
         else:
             self.surface_format = "rgba8unorm"
 
-        # Live Graphics Feature Flags (controllable via F1..F6 hotkeys!)
+        # Live graphics feature flags (keys 2 through 6)
         self.sea_preset_idx = 1          # 1 = Tropical Breeze
-        self.time_preset_idx = 0         # 0 = Tropical Noon
         self.subdiv_level = 1            # 0 / 1 / 2 live Loop subdivision
         self.csm_enabled = True
         self.ssao_enabled = True
@@ -344,12 +363,13 @@ class DesktopHighPrecisionRenderer:
 
         # Simulation state
         self.sim_time = 0.0
+        self.sea_level = 0.0
         self.sim_accum = 0.0
         self.sim_origin = np.array([-N // 2, -N // 2], dtype=np.int32)
         self.wave_phase = 0
         self.foam_phase = 0
         self._pending_contacts = []
-        self._prev_player_xz = None
+        self._prev_player = None
         self._seen_ripples = set()
         # Ambient 3D water spray droplets, surf mist, underwater bubbles & grill embers
         # Each entry: [x, y, z, vx, vy, vz, size, age, life, kind] (kind 0=water spray, 1=uw bubble, 2=ember)
@@ -361,6 +381,8 @@ class DesktopHighPrecisionRenderer:
         self._mesh_cache = {}
         self._subdiv_scene_cache = {}
         self._static_world_key = None
+        self._recent_coast_views = {}
+        self._coast_view_center = None
         self._static_camera_bounds = []
         self._static_camera_volumes = []
         self._camera_mesh_volumes = {}
@@ -396,9 +418,9 @@ class DesktopHighPrecisionRenderer:
 
         # 2. 128x128 2D Wave PDE + Persistent Foam & Wet-Sand Swash buffers
         grid_bytes = N * N * 16
-        self.wave_bufs = [d.create_buffer(size=grid_bytes, usage=st), d.create_buffer(size=grid_bytes, usage=st)]
+        self.wave_bufs = [d.create_buffer(size=grid_bytes, usage=st | wgpu.BufferUsage.COPY_SRC) for _ in range(2)]
         self.foam_bufs = [d.create_buffer(size=grid_bytes, usage=st), d.create_buffer(size=grid_bytes, usage=st)]
-        self.sim_params_buf = d.create_buffer(size=64, usage=uni)
+        self.sim_params_buf = d.create_buffer(size=80, usage=uni)
         self.contacts_buf = d.create_buffer(size=MAX_CONTACTS * 32, usage=st)
         self.bath_buf = d.create_buffer(size=BATH_SIZE * BATH_SIZE * 4, usage=st)
         # Zero initial states cleanly
@@ -499,8 +521,9 @@ class DesktopHighPrecisionRenderer:
         )
 
         # Shader modules
-        world_mod = d.create_shader_module(code=(SHADERS / "desktop_world.wgsl").read_text())
-        water_mod = d.create_shader_module(code=(SHADERS / "desktop_water.wgsl").read_text())
+        sky = (SHADERS / "desktop_sky.wgsl").read_text(encoding="utf8")
+        world_mod = d.create_shader_module(code=(SHADERS / "desktop_world.wgsl").read_text(encoding="utf8") + sky)
+        water_mod = d.create_shader_module(code=(SHADERS / "desktop_water.wgsl").read_text(encoding="utf8") + sky)
         post_mod = d.create_shader_module(code=(SHADERS / "desktop_post.wgsl").read_text())
 
         vtx_layout = [{
@@ -875,13 +898,13 @@ class DesktopHighPrecisionRenderer:
         """Queue a physical wave impulse on the 128x128 2D damped wave PDE patch."""
         if len(self._pending_contacts) < MAX_CONTACTS:
             self._pending_contacts.append((float(x), float(z), float(max(radius, 0.18)),
-                                           float(impulse[0]), float(impulse[1]), float(impulse[2]), False))
+                                           float(impulse[0]), float(impulse[1]), float(impulse[2]), 0))
 
     def add_footprint(self, x: float, z: float, radius: float = 0.22):
         """Stamp a persistent soft-sand footprint crater into the GPU foam/sand buffer."""
         if len(self._pending_contacts) < MAX_CONTACTS:
             self._pending_contacts.append((float(x), float(z), float(max(radius, 0.12)),
-                                           0.0, 0.0, 0.0, True))
+                                           0.0, 0.0, 0.0, -1))
 
     def _recenter_sim_grid(self, cx: float, cz: float):
         """Scroll 128x128 ring-buffered wave & foam patch cleanly with zero stale stripes."""
@@ -998,48 +1021,47 @@ class DesktopHighPrecisionRenderer:
         p.end()
 
         # Fixed-step 2D Wave PDE + Foam/Swash advection (capped at 3 substeps/frame for stability)
-        self.sim_accum = min(self.sim_accum + dt, DT * 3.0)
-        steps = int(self.sim_accum // DT)
-        if steps < 1:
-            steps = 1
-            step_dt = max(dt, 1e-3)
-        else:
-            self.sim_accum -= steps * DT
-            step_dt = DT
+        self.sim_accum += dt
+        steps = min(3, int((self.sim_accum + 1e-9) / DT))
+        if not steps:
+            # Retain impulses for the next tick on high refresh rate displays.
+            return
+        self.sim_accum -= steps * DT
+        step_dt = DT
 
         # Pack pending wave impulses + sand footprint stamps into GPU storage buffer
         contact_count = min(len(self._pending_contacts), MAX_CONTACTS)
         if contact_count > 0:
             c_arr = np.zeros((contact_count, 8), dtype=np.float32)
             for idx, item in enumerate(self._pending_contacts[:contact_count]):
-                cx, cz, rad, ix, iy, iz, is_fp = item
+                cx, cz, rad, ix, iy, iz, mode = item
                 wsum = max(1.0, math.pi * (rad / DX) ** 2 / 3.0)
-                c_arr[idx] = (cx, cz, rad, 1.0 / wsum, ix, iy, iz, -1.0 if is_fp else self.sim_time)
+                c_arr[idx] = (cx, cz, rad, 1.0 / wsum, ix, iy, iz, mode)
             self.queue.write_buffer(self.contacts_buf, 0, c_arr.tobytes())
             self._pending_contacts.clear()
 
         mass = DENSITY * (DX ** 2) * CONTACT_THICKNESS
         courant_sq = min(0.24, (SPEED * step_dt / DX) ** 2)
         bath_inv = 1.0 / (2.0 * BATH_HALF_SPAN)
-        params_arr = np.zeros(16, dtype=np.float32)
         # First 4 values are i32 packed in bytes!
-        params_bytes = bytearray(64)
+        params_bytes = bytearray(80)
         import struct
         struct.pack_into(
-            "4i12f", params_bytes, 0,
+            "4i16f", params_bytes, 0,
             int(self.sim_origin[0]), int(self.sim_origin[1]), N, contact_count,
             DX, step_dt, courant_sq, mass,
             float(self._bath_origin[0]), float(self._bath_origin[1]), bath_inv, bath_inv,
             float(BATH_SIZE), float(BATH_SIZE), float(self.sim_time), float(preset["swell"]),
+            self.sea_level, 0., 0., 0.,
         )
         self.queue.write_buffer(self.sim_params_buf, 0, bytes(params_bytes))
 
         wg = (N + 15) // 16
         for s_i in range(steps):
-            if s_i > 0 and contact_count > 0:
-                # Apply impulses only on first substep
-                struct.pack_into("i", params_bytes, 12, 0)
-                self.queue.write_buffer(self.sim_params_buf, 0, bytes(params_bytes))
+            if s_i == 1 and contact_count:
+                # Queue writes happen before submission. Clear in command order
+                # so only the first substep sees the impulses.
+                enc.clear_buffer(self.sim_params_buf, 12, 4)
 
             cp = enc.begin_compute_pass()
             cp.set_pipeline(self.pipe_wave)
@@ -1058,14 +1080,26 @@ class DesktopHighPrecisionRenderer:
     # ------------------------------------------------------------------
     # M4 High-Precision World Parts Assembly (Upgrading Trees/Guns/Rocks/Fish)
     # ------------------------------------------------------------------
-    def _get_static_world_batches(self, game, sub: int):
+    def _get_static_world_batches(self, game, sub: int, eye_cam):
         """Bake & GPU-batch all static coastal architecture, rocks, trees, palms & corals ONCE!
 
         Collapses ~420 static draw calls down to ~45 GPU-merged world batches, cutting Python
         per-frame assembly + Mesa OpenGL driver draw-call overhead by ~8x!
         """
-        key = (id(game), sub, tuple(game.corals[:4]), len(game.corals), len(game.rocks))
+        eye = (eye_cam.x, eye_cam.height, eye_cam.z)
+        old_center = self._coast_view_center
+        center = tuple(previous if abs(value - previous) <= 11.5 else round(value / 16.0) * 16.0
+                       for value, previous in zip(eye, old_center or (math.inf,) * 3))
+        self._coast_view_center = center
+        center_x, center_y, center_z = center
+        key = (id(game), sub, center_x, center_y, center_z, tuple(game.corals[:4]), len(game.corals), len(game.rocks))
         if key == self._static_world_key:
+            return self._static_world_batches
+        cached = self._recent_coast_views.pop(key, None)
+        if cached is not None:
+            self._recent_coast_views[key] = cached
+            self._static_world_key = key
+            self._static_world_batches, self._static_camera_bounds, self._static_camera_volumes = cached
             return self._static_world_batches
 
         batches = []
@@ -1073,6 +1107,11 @@ class DesktopHighPrecisionRenderer:
         camera_volumes = []
         mesh_groups = {}
         cx, cz = game.cabin_pos
+
+        def distance(x, z, y=None):
+            if y is None:
+                y = float(coastal_height(x, z))
+            return math.hypot(x - center_x, y - center_y, z - center_z)
 
         def bake_blocker(mesh, transform, *, split=False, sway=0.0):
             baked = _bake_world_mesh(mesh, transform)
@@ -1120,10 +1159,10 @@ class DesktopHighPrecisionRenderer:
 
         # 1. Static Camp Architecture (Cabin excluding dynamic door, Pier, Grill, Worktable, Crate, Board)
         static_arch = []
-        for p in hq_cabin_parts(cx, cz, float(coastal_height(cx, cz)), door_open=False):
+        for p in hq_cabin_parts(cx, cz, float(coastal_height(cx, cz)), door_open=False, scale=game.cabin_scale):
             if p.tag != "cabin_door":
                 static_arch.append(p)
-        static_arch.extend(hq_pier_parts(game.pier_z))
+        static_arch.extend(hq_pier_parts(game.pier_z, extended=game.expanded_coast))
         gx, gz = game.grill_pos
         gy = float(coastal_height(gx, gz))
         static_arch.extend(hq_grill_parts(gx, gz, gy))
@@ -1139,9 +1178,12 @@ class DesktopHighPrecisionRenderer:
         # 2. All Coastal Rocks & Sea Stacks -> 1 single GPU draw call!
         rock_meshes = []
         for rx, rz, rsc, ryaw, rvar in game.rocks:
+            dist = distance(rx, rz)
+            if dist > VIEW_DISTANCE:
+                continue
             ry = float(coastal_height(rx, rz))
             rock_meshes.append(bake_blocker(
-                hq_rock_mesh(rvar, subdiv_level=sub),
+                hq_rock_mesh(rvar, subdiv_level=lod_for_distance(sub, dist)),
                 Transform((rx, ry - 0.35, rz), (0, ryaw, 0), (rsc, rsc, rsc)),
             ))
         if rock_meshes:
@@ -1149,20 +1191,24 @@ class DesktopHighPrecisionRenderer:
                       "rock", cast_shadow=True, cache_tag=f"__st_rocks_s{sub}")
 
         # 3. Entire 100% Tropical Forest + Upper-Beach Coconut Palms -> ONLY 8 GPU draw calls!
-        f_trunk, f_canopy = hq_broadleaf_meshes(subdiv_level=sub)
         p_trunk, p_needles = hq_pine_meshes()
-        palm_trunk, palm_crown, palm_nuts = hq_palm_meshes(subdiv_level=sub)
         bush_m = hq_bush_mesh()
 
         buckets = {k: [] for k in ("palm_t", "palm_c", "palm_n", "ban_t", "ban_c", "banyan_t", "banyan_c", "bush")}
         for fx, fz, kind, fsc, fyaw in game.forest:
+            dist = distance(fx, fz)
+            if dist > VIEW_DISTANCE:
+                continue
+            detail = lod_for_distance(sub, dist)
             fy = float(coastal_height(fx, fz))
             tr = Transform((fx, fy - 0.12, fz), (0, fyaw, 0), (fsc, fsc, fsc))
             if kind == "palm_grove":
+                palm_trunk, palm_crown, palm_nuts = hq_palm_meshes(detail)
                 buckets["palm_t"].append(bake_blocker(palm_trunk, tr, sway=0.08))
                 buckets["palm_c"].append(bake_blocker(palm_crown, tr, sway=1.0))
                 buckets["palm_n"].append(bake_blocker(palm_nuts, tr))
             elif kind == "broadleaf":
+                f_trunk, f_canopy = hq_broadleaf_meshes(detail)
                 buckets["banyan_t"].append(bake_blocker(f_trunk, tr, sway=0.08))
                 buckets["banyan_c"].append(bake_blocker(f_canopy, tr, sway=1.0))
             elif kind == "pine":
@@ -1171,7 +1217,11 @@ class DesktopHighPrecisionRenderer:
             else:
                 buckets["bush"].append(bake_blocker(bush_m, tr, sway=1.0))
 
-        for px, pz, size in palms(-18.0, -12.0, 72):
+        for px, pz, size in (() if game.expanded_coast else palms(-18.0, -12.0, 72)):
+            dist = distance(px, pz)
+            if dist > VIEW_DISTANCE:
+                continue
+            palm_trunk, palm_crown, palm_nuts = hq_palm_meshes(lod_for_distance(sub, dist))
             if px > -14.0 or math.hypot(px - cx, pz - cz) < 5.6:
                 continue
             py = float(coastal_height(px, pz))
@@ -1199,10 +1249,12 @@ class DesktopHighPrecisionRenderer:
         # 4. All Underwater Coral Reefs grouped by (variant, color) -> ~15 GPU draw calls!
         coral_groups = {}
         for rx, rz, rvar, rsc, ryaw, rcol in game.corals:
+            if distance(rx, rz) > VIEW_DISTANCE:
+                continue
             ry = float(coastal_height(rx, rz))
             gk = (rvar % 4, tuple(round(c, 3) for c in rcol))
             coral_groups.setdefault(gk, []).append(bake_blocker(
-                hq_coral_mesh(rvar), Transform((rx, ry - 0.05, rz), (0, ryaw, 0), (rsc, rsc, rsc)),
+                hq_coral_mesh(rvar, lod_for_distance(sub, distance(rx, rz))), Transform((rx, ry - 0.05, rz), (0, ryaw, 0), (rsc, rsc, rsc)),
             ))
         for gi, ((cv, rcol), mlist) in enumerate(coral_groups.items()):
             add_batch(
@@ -1211,10 +1263,70 @@ class DesktopHighPrecisionRenderer:
                 "coral", emissive=0.05, cast_shadow=False, cache_tag=f"__st_coral_{gi}",
             )
 
+        if game.expanded_coast:
+            habitat_batches = {}
+            for kind, x, y, z, size, yaw in game.habitats:
+                dist = distance(x, z, y)
+                if dist > VIEW_DISTANCE:
+                    continue
+                if kind == "tide_pool":
+                    tag = "pool"
+                elif kind in ("lanternfish", "shrimp"):
+                    tag = "migrating"
+                elif kind in ("angler", "dragonfish", "squid"):
+                    tag = "pelagic"
+                else:
+                    tag = "habitat"
+                solid = tag == "habitat" and kind not in ("eelgrass", "kelp", "seaweed")
+                section = coastal_chunk(z) if tag in ("pelagic", "migrating") else -1
+                tr = _habitat_matrix(x, y, z, size, yaw, solid)
+                # All material groups of one animal share one camera volume.
+                group = len(camera_bounds)
+                volumes = []
+                for mesh, color, emissive in habitat_meshes(kind, lod_for_distance(sub, dist)):
+                    pool_water = kind == "tide_pool" and emissive > 0
+                    if tag == "pool" and not pool_water:
+                        baked = bake_blocker(mesh, tr)
+                    else:
+                        baked = _bake_world_mesh(mesh, tr)
+                        if solid:
+                            volumes.append((MeshVolume(baked), None))
+                            mesh_groups[id(baked)] = np.array([[0, baked.faces.size, group]])
+                        else:
+                            mesh_groups[id(baked)] = np.empty((0, 3), dtype=np.intp)
+                    roughness = .16 if pool_water else .72
+                    habitat_batches.setdefault((color, emissive, roughness, tag, section), []).append(baked)
+                if volumes:
+                    xyz = np.concatenate([vol.mesh.positions for vol, _ in volumes])
+                    camera_bounds.append(np.stack((xyz.min(axis=0), xyz.max(axis=0))))
+                    camera_volumes.append(tuple(volumes))
+            for idx, ((color, emissive, roughness, tag, section), items) in enumerate(habitat_batches.items()):
+                add_batch(merge_blockers(items), Material(color=color, roughness=roughness, texture_scale=section),
+                          tag, emissive=emissive, cast_shadow=tag == "habitat", cache_tag=f"__habitat_{idx}")
+
+            fences, deep_ridge = [], []
+            for z in range(-COAST_LIMIT + 2, COAST_LIMIT, 4):
+                if distance(LAND_LIMIT, z) <= VIEW_DISTANCE:
+                    y = float(coastal_height(LAND_LIMIT, z))
+                    fences.append(bake_blocker(fence_section(), Transform((LAND_LIMIT, y, z)), split=True))
+                if z % 12 == 2 and distance(SEA_LIMIT, z) <= VIEW_DISTANCE:
+                    y = float(coastal_height(SEA_LIMIT, z))
+                    tr = Transform((SEA_LIMIT + 2.5, y - 1.0, z), (0, 7 * (z % 9), 0), (4.0, 7.0, 9.0))
+                    deep_ridge.append(bake_blocker(hq_rock_mesh(0, 0), tr))
+            if fences:
+                add_batch(merge_blockers(fences), Material(color=(.44, .31, .20), roughness=.82),
+                          "pier", cache_tag="__land_fence")
+            if deep_ridge:
+                add_batch(merge_blockers(deep_ridge), Material(color=(.19, .23, .28), roughness=.92),
+                          "rock", cache_tag="__deep_ridge")
+
         self._static_world_key = key
         self._static_world_batches = batches
         self._static_camera_bounds = camera_bounds
         self._static_camera_volumes = camera_volumes
+        self._recent_coast_views[key] = (batches, camera_bounds, camera_volumes)
+        if len(self._recent_coast_views) > 2:
+            del self._recent_coast_views[next(iter(self._recent_coast_views))]
         return batches
 
     def _assemble_hq_world_parts(self, game, eye_cam, sim_time, include_viewmodel, player_cam, swimming, doors):
@@ -1239,14 +1351,15 @@ class DesktopHighPrecisionRenderer:
             "stingray": 4.0,
             "moon_jelly": 5.0,
         }
-        for fish in game.fish:
+        for fish in game.nearby_fish(eye_cam.z, 44):
             if not fish.alive:
                 continue
-            if (fish.x - eye_cam.x) ** 2 + (fish.z - eye_cam.z) ** 2 > 44.0 ** 2:
+            if (fish.x-eye_cam.x)**2 + (fish.z-eye_cam.z)**2 + (fish.y-eye_cam.height)**2 > 44.0**2:
                 continue
             info = SPECIES_INFO[fish.species]
             wag_rate = 16.0 if fish.flee_timer > 0 else 7.5
-            wag = math.sin(sim_time * wag_rate + fish.phase) * (15.0 if fish.flee_timer > 0 else 8.0)
+            local_time = game.sections[fish.section].motion_time if fish.section >= 0 else sim_time
+            wag = math.sin(local_time * wag_rate + fish.phase) * (15.0 if fish.flee_timer > 0 else 8.0)
             mat = Material(
                 color=info["color"], metallic=info["metallic"], roughness=info["roughness"],
                 texture="plain",
@@ -1254,9 +1367,9 @@ class DesktopHighPrecisionRenderer:
             )
             em = 0.16 if fish.species == "moon_jelly" else 0.0
             parts.append(RenderPart(
-                hq_fish_mesh(fish.species, subdiv_level=sub), mat,
+                hq_fish_mesh(fish.species, subdiv_level=lod_for_distance(sub, math.hypot(fish.x - eye_cam.x, fish.z - eye_cam.z))), mat,
                 Transform((fish.x, fish.y, fish.z), (0.0, math.degrees(fish.yaw) + wag, 0.0)),
-                emissive=em, tag="fish", cast_shadow=(fish.y > -2.5),
+                emissive=em, tag="fish", cast_shadow=(fish.y > -2.5), motion_time=local_time,
             ))
 
         # 8. Airborne Leaping Fish (How to Fish shoot-bonus target!)
@@ -1306,7 +1419,7 @@ class DesktopHighPrecisionRenderer:
         show_rod = (
             (game.weapon == "rod" or f.state in ("casting", "waiting", "qte"))
             and (not swimming or f.state != "idle")
-            and eye_cam.height > -0.20
+            and eye_cam.height > self.sea_level - 0.20
         )
         if show_rod and game.enabled:
             if include_viewmodel:
@@ -1378,13 +1491,13 @@ class DesktopHighPrecisionRenderer:
             kind = p[9]
             if kind == 0:  # airborne water spray droplet
                 p[4] -= 5.8 * dt
-                if p[1] < -0.05:
+                if p[1] < self.sea_level - 0.05:
                     continue
             elif kind == 1:  # delicate underwater rising air micro-bubble
                 p[4] += 0.22 * dt
                 p[3] += math.sin(self.sim_time * 4.2 + p[0] * 6.0 + p[2] * 3.0) * 0.14 * dt
                 p[5] += math.cos(self.sim_time * 3.8 + p[2] * 5.5) * 0.14 * dt
-                if p[1] > -0.05:
+                if p[1] > self.sea_level - 0.05:
                     continue
             else:  # rising BBQ grill ember
                 p[4] += 0.25 * dt
@@ -1397,7 +1510,7 @@ class DesktopHighPrecisionRenderer:
 
         wind_f = SEA_PRESETS[self.sea_preset_idx]["wind_factor"]
         # 1. Curved swash-zone breaking spray droplets + rock splashes
-        if eye_cam.height > -0.2:
+        if eye_cam.height > self.sea_level - 0.2:
             # Fine effervescent surf spray bursting right along the curved advancing swash bore!
             for _ in range(6 if wind_f >= 0.9 else 4):
                 sz = float(eye_cam.z + rng.uniform(-16.0, 16.0))
@@ -1406,30 +1519,31 @@ class DesktopHighPrecisionRenderer:
                 if (sx - eye_cam.x) ** 2 + (sz - eye_cam.z) ** 2 > 22.0 ** 2:
                     continue
                 bed = float(coastal_height(sx, sz))
-                if -0.35 <= bed <= 0.34:
+                if -0.35 <= bed - self.sea_level <= 0.34:
                     self._fx_particles.append([
-                        sx, max(0.06, bed + 0.05), sz,
+                        sx, max(self.sea_level + 0.06, bed + 0.05), sz,
                         float(rng.uniform(-1.3, 0.3)), float(rng.uniform(0.55, 1.65) * max(0.6, wind_f)), float(rng.uniform(-0.5, 0.5)),
                         float(rng.uniform(0.024, 0.056)), 0.0, float(rng.uniform(0.32, 0.65)), 0,
                     ])
             # Splashes kicking off nearby sea-stacks & boulders standing in the waves
             if game is not None:
                 for rx, rz, rsc, _, _ in game.rocks:
-                    if (rx - eye_cam.x) ** 2 + (rz - eye_cam.z) ** 2 < 26.0 ** 2 and float(coastal_height(rx, rz)) < 0.0:
+                    if (rx - eye_cam.x) ** 2 + (rz - eye_cam.z) ** 2 < 26.0 ** 2 and float(coastal_height(rx, rz)) < self.sea_level:
                         if rng.random() < 0.45:
                             ang = float(rng.uniform(0.0, math.tau))
                             rr = (1.35 + float(rng.uniform(0.0, 0.5))) * rsc
                             self._fx_particles.append([
-                                rx + math.cos(ang) * rr, 0.08, rz + math.sin(ang) * rr,
+                                rx + math.cos(ang) * rr, self.sea_level + 0.08, rz + math.sin(ang) * rr,
                                 math.cos(ang) * float(rng.uniform(0.4, 1.3)), float(rng.uniform(0.9, 2.2) * max(0.65, wind_f)),
                                 math.sin(ang) * float(rng.uniform(0.4, 1.3)),
                                 float(rng.uniform(0.038, 0.075)), 0.0, float(rng.uniform(0.42, 0.78)), 0,
                             ])
             # Continuous wake droplets when player swims on water surface
-            if player_cam is not None and cam_state is not None and cam_state.locomotion == "swim" and cam_state.speed > 0.6:
+            if (player_cam is not None and cam_state is not None and cam_state.locomotion == "swim"
+                    and -.25 < player_cam.height - self.sea_level < 1.2 and cam_state.speed > .6):
                 for _ in range(2):
                     self._fx_particles.append([
-                        player_cam.x + float(rng.uniform(-0.35, 0.35)), 0.06, player_cam.z + float(rng.uniform(-0.35, 0.35)),
+                        player_cam.x + float(rng.uniform(-0.35, 0.35)), self.sea_level + 0.06, player_cam.z + float(rng.uniform(-0.35, 0.35)),
                         float(rng.uniform(-1.0, 1.0)), float(rng.uniform(0.9, 2.0)), float(rng.uniform(-1.0, 1.0)),
                         float(rng.uniform(0.035, 0.065)), 0.0, float(rng.uniform(0.32, 0.58)), 0,
                     ])
@@ -1440,8 +1554,10 @@ class DesktopHighPrecisionRenderer:
                 bx = float(eye_cam.x + rng.uniform(-6.5, 6.5))
                 bz = float(eye_cam.z + rng.uniform(-6.5, 6.5))
                 bed = float(coastal_height(bx, bz))
-                if bed < -0.45:
-                    by = float(rng.uniform(max(bed + 0.12, eye_cam.height - 2.6), min(-0.18, eye_cam.height + 1.4)))
+                low = max(bed + 0.12, eye_cam.height - 2.6)
+                high = min(self.sea_level - 0.18, eye_cam.height + 1.4)
+                if low < high:
+                    by = float(rng.uniform(low, high))
                     n_cl = 2 if rng.random() < 0.65 else 3
                     for ci in range(n_cl):
                         rad_b = float(rng.uniform(0.005, 0.015)) * (1.0 if ci == 0 else 0.72)
@@ -1481,34 +1597,71 @@ class DesktopHighPrecisionRenderer:
         fac = (u.faces[None, :, :] + offsets).reshape(n * nf, 3)
         return Mesh(pos, nrm, uvs, fac)
 
-    def _inject_gameplay_contacts(self, player_cam, cam_state, game):
-        """Translate swimming wakes, bobber splashes, and gameplay ripples into PDE contacts."""
-        if player_cam is not None:
-            px, pz = float(player_cam.x), float(player_cam.z)
-            bed = float(coastal_height(px, pz))
-            if self._prev_player_xz is not None and bed < 0.08 and player_cam.height < 1.35:
-                dx = px - self._prev_player_xz[0]
-                dz = pz - self._prev_player_xz[1]
-                dist = math.hypot(dx, dz)
-                if dist > 0.015:
-                    # Continuous V-shaped swimming / wading wake!
-                    strength = -6.5 if (cam_state and cam_state.swim_blend > 0.35) else -3.8
-                    self.add_contact(px, pz, 0.52, (dx * 16.0, strength, dz * 16.0))
-            self._prev_player_xz = (px, pz)
+    @staticmethod
+    def _wave_center(camera, game):
+        # Long casts land beyond the normal 8 m half-width. Keep the bobber
+        # and the angler inside the undamped part of the same wave grid.
+        x, z = camera.x, camera.z
+        if game and game.fishing.state in ("casting", "waiting", "qte", "leaping"):
+            tx, _, tz = game.fishing.cast_target
+            limit = (N//2 - 16) * DX
+            x += max(-limit, min(limit, (tx-x)*.5))
+            z += max(-limit, min(limit, (tz-z)*.5))
+        return x, z
 
-        if game is not None:
-            # Convert any new gameplay ripple events into genuine 2D wave PDE impulses
-            for r in game.ripples[-6:]:
-                rid = id(r)
-                if rid not in self._seen_ripples:
-                    self._seen_ripples.add(rid)
-                    self.add_contact(r.x, r.z, 0.58, (0.0, -14.0 * float(r.strength), 0.0))
-            if len(self._seen_ripples) > 128:
-                self._seen_ripples.clear()
-            # Bobber gentle periodic tug while fishing QTE is active
-            f = game.fishing
-            if f.state == "qte":
-                self.add_contact(f.bob_x, f.bob_z, 0.42, (0.0, -4.5 * (0.5 + f.tension), 0.0))
+    def _inject_gameplay_contacts(self, player_cam, cam_state, game, dt=1/60):
+        """Displace the water at the body and return it in the trailing wake."""
+        if player_cam is not None:
+            x, z = float(player_cam.x), float(player_cam.z)
+            height = player_cam.height - self.sea_level
+            prev = self._prev_player
+            self._prev_player = (x, height, z)
+            if prev and -.4 < height < 1.6 and coastal_height(x, z) < self.sea_level:
+                dx, dy, dz = x-prev[0], height-prev[1], z-prev[2]
+                travel = math.hypot(dx, dz)
+                # Ignore camera resets and teleports, including changes to the dive depth.
+                if travel < 1.25 and abs(dy) < .9:
+                    if travel > .0001:
+                        fx, fz = dx/travel, dz/travel
+                        swim = cam_state is not None and cam_state.locomotion == "swim"
+                        drag = min(.17, travel) * (92. if swim else 56.)
+                        self.add_contact(x, z, .49, (dx*20, -drag, dz*20))
+                        for side in (-1, 1):
+                            sx, sz = -side*fz, side*fx
+                            self.add_contact(x-.34*fx+.29*sx, z-.34*fz+.29*sz, .34,
+                                             (sx*drag*.25, drag*.5, sz*drag*.25))
+                    if abs(height) < .35 and abs(dy) > .002:
+                        self.add_contact(x, z, .44, (0., dy*56., 0.))
+
+        if game is None or not game.enabled:
+            return
+        live = set()
+        for r in game.ripples:
+            key = (r.born, r.x, r.z, r.strength)
+            live.add(key)
+            if key not in self._seen_ripples:
+                self.add_contact(r.x, r.z, .58, (0., -14.*r.strength, 0.))
+        self._seen_ripples = live
+        f = game.fishing
+        if f.state == "qte":
+            tug = math.sin(self.sim_time * (14. if f.fish_thrashing else 7.))
+            self.add_contact(f.bob_x, f.bob_z, .42, (0., 240.*dt*tug*(.5+f.tension), 0.))
+        for x, z, fx, fz, strength in game.surface_wakes:
+            kick = strength * 110.
+            self.add_contact(x, z, .24, (fx*kick, -kick, fz*kick))
+            self.add_contact(x-.32*fx, z-.32*fz, .24, (-fx*kick, kick, -fz*kick))
+        game.surface_wakes.clear()
+
+        # The foam pass knows the instantaneous wave height, including breaking
+        # waves. Send nearby shell beds and intertidal animals once per tick.
+        if player_cam and game.sections and self.sim_accum + dt >= DT - 1e-9:
+            index = coastal_chunk(player_cam.z)
+            for section in game.sections[max(0, index-1):index+2]:
+                for x, y, z, height, radius in section.intertidal:
+                    if (abs(x-player_cam.x) <= 8 and abs(z-player_cam.z) <= 8
+                            and y-.55 < self.sea_level < y+height+.2
+                            and len(self._pending_contacts) < MAX_CONTACTS):
+                        self._pending_contacts.append((x, z, radius, y, y+height, 0., -2))
 
     # ------------------------------------------------------------------
     # Main Frame Render (to Swapchain or Offscreen Capture)
@@ -1544,12 +1697,12 @@ class DesktopHighPrecisionRenderer:
             return ((self._camera_mesh_volumes[key], np.linalg.inv(transform)),)
 
         if game is not None:
-            static_batches = self._get_static_world_batches(game, self.subdiv_level)
+            static_batches = self._get_static_world_batches(game, self.subdiv_level, eye_cam)
             bounds.extend(self._static_camera_bounds)
             if third_person:
                 volumes.extend(self._static_camera_volumes)
             cx, cz = game.cabin_pos
-            doors = tuple(p for p in hq_cabin_parts(cx, cz, float(coastal_height(cx, cz)), game.door_open)
+            doors = tuple(p for p in hq_cabin_parts(cx, cz, float(coastal_height(cx, cz)), game.door_open, scale=game.cabin_scale)
                           if p.tag == "cabin_door")
             if doors:
                 door_group = len(bounds)
@@ -1563,11 +1716,14 @@ class DesktopHighPrecisionRenderer:
         scene_draws = []
         for obj in scene.objects:
             mesh = obj.mesh
-            if self.subdiv_level > 0 and obj.primitive in ("cube", "sphere", "cylinder", "cone", "prism", "frustum"):
-                ck = (id(mesh), self.subdiv_level)
+            obj_x, obj_y, obj_z = obj.transform.position
+            detail = lod_for_distance(self.subdiv_level,
+                                      math.hypot(obj_x - eye_cam.x, obj_y - eye_cam.height, obj_z - eye_cam.z))
+            if detail > 0 and obj.primitive in ("cube", "sphere", "cylinder", "cone", "prism", "frustum"):
+                ck = (id(mesh), detail)
                 sm = self._subdiv_scene_cache.get(ck)
                 if sm is None:
-                    sm = loop_subdivide(mesh, levels=self.subdiv_level,
+                    sm = loop_subdivide(mesh, levels=detail,
                                         crease_angle_deg=180.0 if obj.primitive == "sphere" else 72.0)
                     self._subdiv_scene_cache[ck] = sm
                 mesh = sm
@@ -1606,8 +1762,10 @@ class DesktopHighPrecisionRenderer:
             if show_char and np.linalg.norm(eye - anchor) < 0.75:
                 show_char, show_vm = False, True
 
+        clock = game.clock if game is not None else None
+        self.sea_level = game.sea_level if clock else tide_height(self.sim_time)
         self._ensure_terrain_and_bathymetry(eye_cam)
-        self._inject_gameplay_contacts(camera, cam_state, game)
+        self._inject_gameplay_contacts(camera, cam_state, game, dt)
         self._step_ambient_particles(dt, eye_cam, camera, cam_state, game)
 
         # Snap clipmap center to 2.0m grid steps around player/eye so vertices never swim!
@@ -1615,6 +1773,8 @@ class DesktopHighPrecisionRenderer:
         clip_cz = round(eye_cam.z / 2.0) * 2.0
 
         light = scene.light
+        if clock:
+            clock.illuminate(light)
         sun = np.asarray(light.sun_direction, np.float32)
         sn = float(np.linalg.norm(sun))
         sun = sun / sn if sn > 1e-6 else np.array([0.42, 0.78, -0.46], np.float32)
@@ -1631,9 +1791,9 @@ class DesktopHighPrecisionRenderer:
 
         # Step Pass 0 (Ocean FFT + 2D Wave PDE + Foam/Swash)
         enc = self.device.create_command_encoder()
-        self._advance_ocean_sim(enc, dt, camera.x, camera.z)
+        self._advance_ocean_sim(enc, dt, *self._wave_center(camera, game))
 
-        # Upload FrameUniforms (464 bytes)
+        # Upload the same linear tint and sea level to all render passes.
         frame_data = np.concatenate([
             vp.T.ravel(),
             inv_vp.T.ravel(),
@@ -1642,10 +1802,11 @@ class DesktopHighPrecisionRenderer:
             np.array([eye_cam.x, eye_cam.height, eye_cam.z, self.sim_time], np.float32),
             np.array([sun[0], sun[1], sun[2], light.sun_intensity], np.float32),
             np.array([light.position[0], light.position[1], light.position[2], light.intensity], np.float32),
-            np.array([light.color[0], light.color[1], light.color[2], light.ambient], np.float32),
+            np.array([light.color[0], light.color[1], light.color[2],
+                      light.ambient * (clock.ambient_scale if clock else 1.)], np.float32),
             np.array([right[0], right[1], right[2], self.width / float(self.height)], np.float32),
             np.array([up[0], up[1], up[2], 0.14], np.float32),
-            np.array([fwd[0], fwd[1], fwd[2], 1.0 if eye_cam.height < -0.02 else 0.0], np.float32),
+            np.array([fwd[0], fwd[1], fwd[2], 1.0 if eye_cam.height < self.sea_level - 0.02 else 0.0], np.float32),
             np.array([float(self.width), float(self.height), 1.0 if csm_active else 0.0, 1.0 if self.ssao_enabled else 0.0], np.float32),
             np.array([1.0 if self.ssr_enabled else 0.0, 1.0 if self.caustics_enabled else 0.0,
                       1.0 if self.foam_enabled else 0.0, 1.0 if self.aces_enabled else 0.0], np.float32),
@@ -1653,7 +1814,9 @@ class DesktopHighPrecisionRenderer:
             np.array([float(self._bath_origin[0]), float(self._bath_origin[1]), bath_inv, bath_inv], np.float32),
             np.array([float(BATH_SIZE), float(BATH_SIZE), preset["swell"], preset["wind_factor"]], np.float32),
             np.array([clip_cx, clip_cz, 16.0, self.exposure], np.float32),
-            np.array([float(np.clip(self.ui_blur, 0.0, 1.0)), 0.0, 0.0, 0.0], np.float32),
+            np.array([float(np.clip(self.ui_blur, 0.0, 1.0)), clock.daylight if clock else 1.,
+                      float(clock.moon) if clock else 0., 0.], np.float32),
+            np.array([*(clock.light_rgb if clock else (1., .96, .89)), self.sea_level], np.float32),
         ]).astype(np.float32)
         self.queue.write_buffer(self.frame_buf, 0, frame_data.tobytes())
 
@@ -1718,6 +1881,12 @@ class DesktopHighPrecisionRenderer:
         if game is not None:
             for (mgpu, col, met, rgh, tex, tsc, em, mk, sway, csh, groups) in static_batches:
                 ranges = None if occluded is None else visible_index_ranges(mgpu[2], groups, occluded)
+                # For pelagic batches the cached scale slot stores the section.
+                # Pass the live motion clock and migration height at draw time.
+                if mk in (8.0, 9.0):
+                    section = game.sections[int(tsc)] if game.sections else None
+                    sway = section.motion_time if section else self.sim_time
+                    tsc = section.rise if section else 0.0
                 push_draw(
                     mgpu, ident, col, metallic=met, roughness=rgh,
                     texture=tex, tex_scale=tsc, emissive=em,
@@ -1731,6 +1900,8 @@ class DesktopHighPrecisionRenderer:
                 mgpu = self._upload_mesh(part.mesh)
                 mat = part.material
                 mk, sway = _mat_kind_and_sway(part.tag)
+                if mk == 4.0:
+                    sway = part.motion_time if part.motion_time is not None else self.sim_time
                 is_vm = part.tag in ("viewmodel", "fishing_rod")
                 push_draw(
                     mgpu, part.transform.matrix(), mat.color,
